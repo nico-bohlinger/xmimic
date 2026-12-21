@@ -103,7 +103,9 @@ class Config:
     critic_vclip_sym: int = 0  # 1: symmetric clip(V, -v_lim, v_lim) instead of one-sided minimum(V, v_lim)
     pi_clip_value: float = 0.1  # elementwise policy-gradient clip
     pi_ema: float = 0.995  # weight average of the policy; the average is the deployed and evaluated policy
-    pi_ema_warm: float = 0.0  # >0: EMA decay warm-up min(pi_ema, (1 + t) / (K + t)) after t policy updates (0: fixed pi_ema)
+    pi_ema_warm: float = 0.0  # >0: EMA decay warm-up min(target, (1 + t) / (K + t)) after t policy updates (0: off)
+    pi_ema_end: float = -1.0  # >=0 with pi_ema_ramp>0: linearly anneal EMA decay target from pi_ema to pi_ema_end
+    pi_ema_ramp: int = 0  # policy updates over which EMA decay ramps linearly from pi_ema to pi_ema_end
     term_rot: float = 0.0  # TRACK XSLAYOUT (ALGO): a TRAINING-ONLY extra termination. A training episode and an imagined rollout also end
     #                        when the root rotation angle against the reference is above this many rad (0: off, the published rule).
     #                        The evaluator and the probe sweeps keep the published rule (height and tilt). WHY: jumps1_subject2 fails
@@ -181,6 +183,7 @@ class Config:
     wm_act: str = "silu"
     critic_act: str = "elu"
     pi_gclip: float = 0.0  # TRACK OPT (ALGO): robust backward pass of the imagination. At every imagined step the cotangent that a rollout sends back through the step carry is clipped to pi_gclip times the batch median of its norm. 0 = off (published), 4 = measured
+    gclip_mode: str = ""  # "" (= env XMIMIC_GCLIP_MODE or "median") | median | ffi | sort | bmed | rms | winsor
     pi_gam: float = 0.0  # TRACK OPT (ALGO): the actor's own discount of the imagined rewards. 0 = gamma (published). 1.02 weighs deep imagined rewards more. The terminal value keeps gamma**H
     pi_out_gain: float = 0.01  # scale of the decoder's last weight matrix at the start
     pi_sym: int = 0  # TRACK NN (ALGO): 1 = the policy is exactly left-right equivariant by weight ties (xmimic/sym.py)
@@ -262,6 +265,7 @@ def parse_args(argv=None) -> Config:
     assert cfg.learner == "fast" or (cfg.pi_gclip == 0 and cfg.pi_gam == 0), "--pi_gclip and --pi_gam are read by --learner fast only"
     assert cfg.imag_remat in ("none", "dots", "full"), "--imag_remat must be none, dots or full"
     assert cfg.obs_mode in ("default", "tilt"), "--obs_mode must be default or tilt"
+    assert cfg.gclip_mode in ("", "median", "ffi", "sort", "bmed", "rms", "winsor"), "--gclip_mode invalid"
     assert 0 <= cfg.delay_max_substeps <= 8, "--delay_max_substeps must be in [0, 8] (0..40 ms)"
     norms = ("none", "ln", "rms", "dyt", "ln1", "rms1", "dyt1")
     acts = ("elu", "silu", "gelu", "relu", "mish", "tanh")
@@ -269,4 +273,5 @@ def parse_args(argv=None) -> Config:
     assert cfg.pi_act in acts and cfg.wm_act in acts and cfg.critic_act in acts, f"activations must be one of {acts}"
     assert cfg.pi_wd >= 0.0 and cfg.pi_lr_end >= 0.0 and cfg.critic_hlg_atoms >= 3, "invalid pi_wd/pi_lr_end/critic_hlg_atoms"
     assert cfg.st_term_sharp > 0.0 and cfg.wspace_std >= 0.0 and cfg.wspace_radial_cap > 0.0, "invalid st_term_sharp/wspace"
+    assert (cfg.pi_ema_end < 0.0 or cfg.pi_ema_end < 1.0) and cfg.pi_ema_ramp >= 0, "invalid pi_ema_end/pi_ema_ramp"
     return cfg

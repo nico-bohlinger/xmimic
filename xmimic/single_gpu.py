@@ -15,8 +15,9 @@ import jax
 import jax.numpy as jnp
 
 from . import trainer_class
+from .aot_cache import AOTCache, AOTSpec
 from .config import Config
-from .runtime import RunLog, compile_all, freeze_gc, run_pipelined, write_json
+from .runtime import RunLog, compile_all, freeze_gc, patch_cross_node_jax_cache, run_pipelined, write_json
 
 
 def run(cfg: Config):
@@ -30,12 +31,25 @@ def run(cfg: Config):
     jax.block_until_ready(carry)
     print(f"setup {time.time() - t_proc:.1f} s | motion {xm.motion.num_frames} frames, {xm.motion.num_bins} bins | "
           f"goal {xm.goal_dim} critic_in {xm.critic_in} wm_in {xm.wm_in} | devices {jax.devices()}", flush=True)
+    patch_cross_node_jax_cache()
     # compile both programs, side by side, before the training clock starts (from the persistent cache: a load)
     t_c = time.time()
     warm, chunk = xm.make_warmup(cfg.warmup_steps), xm.make_chunk(cfg.log_every)
     carry_aval = jax.eval_shape(warm, consts, carry)[0]
-    lowered = (warm.lower(consts, carry), chunk.lower(consts, carry_aval))
-    warm, chunk = compile_all([lambda lw=lw: lw.compile() for lw in lowered])
+    aot = AOTCache.from_env(xm, cfg)
+    if aot is not None:
+        warm, chunk = aot.compile_specs([
+            AOTSpec("warm", warm, (consts, carry), target_devices=[jax.local_devices()[0]]),
+            AOTSpec("chunk", chunk, (consts, carry_aval), target_devices=[jax.local_devices()[0]]),
+        ])
+    else:
+        lw_warm = warm.lower(consts, carry)
+        lw_chunk = chunk.lower(consts, carry_aval)
+        warm, chunk = compile_all(
+            [lw_warm.compile, lw_chunk.compile],
+            names=["warm", "chunk"],
+            weights=[len(lw_warm.as_text()), len(lw_chunk.as_text())],
+        )
     compile_s = time.time() - t_c
     print(f"aot compile: {compile_s:.1f} s (excluded from the training clock)", flush=True)
     write_json(os.path.join(cfg.log_dir, "compile.json"), {"compile_s": compile_s})

@@ -493,10 +493,14 @@ class XMimic:
 
     def _ema_decay(self, avg_n):
         c = self.cfg
-        if c.pi_ema_warm <= 0.0:
-            return c.pi_ema
         t = avg_n.astype(jnp.float32)
-        return jnp.minimum(c.pi_ema, (1.0 + t) / (c.pi_ema_warm + t))
+        target = c.pi_ema
+        if c.pi_ema_end >= 0.0 and c.pi_ema_ramp > 0:
+            frac = jnp.clip(t / float(c.pi_ema_ramp), 0.0, 1.0)
+            target = c.pi_ema + frac * (c.pi_ema_end - c.pi_ema)
+        if c.pi_ema_warm <= 0.0:
+            return target
+        return jnp.minimum(target, (1.0 + t) / (c.pi_ema_warm + t))
 
     def policy_update(self, consts, carry, key, lr, pi_lr, batch=None):
         """BPTT policy update, policy EMA, then the critic phase. ``batch`` = (starts, o_hist0) sampled elsewhere (the

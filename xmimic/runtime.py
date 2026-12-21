@@ -8,6 +8,7 @@ import gc
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -17,6 +18,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from . import nets
+
+_TRANSIENT_COMPILE_RE = re.compile(r"ptxas|nvlink|CUDA_ERROR|RESOURCE_EXHAUSTED")
 
 
 def freeze_gc():
@@ -28,14 +31,63 @@ def freeze_gc():
     gc.freeze()
 
 
-def compile_all(jobs):
+def patch_cross_node_jax_cache() -> bool:
+    """Ignore per-node host/PCIe topology in JAX persistent cache keys so identical-GPU SLURM nodes share 100% of cache hits."""
+    if os.environ.get("XMIMIC_CROSS_NODE_CACHE", "1") == "0":
+        return False
+    try:
+        # Never call jax.process_count() here before PJRT init; check env guards when multi-process.
+        if int(os.environ.get("SLURM_NTASKS", "1")) > 1 or int(os.environ.get("OMPI_COMM_WORLD_SIZE", "1")) > 1:
+            return False
+        from jax._src import cache_key
+
+        if not getattr(cache_key._hash_accelerator_config, "_xmimic_patched", False):
+            def _hash_devices_only(hash_obj, accelerators, *unused):
+                return cache_key._hash_devices(hash_obj, accelerators)
+
+            _hash_devices_only._xmimic_patched = True
+            cache_key._hash_accelerator_config = _hash_devices_only
+        return True
+    except Exception:
+        return False
+
+
+def compile_all(jobs, names=None, weights=None):
     """Run compile jobs (zero-argument callables, e.g. ``lowered.compile``) in parallel threads and return their results in
     order. XLA's backend compilation releases the GIL, so independent programs compile side by side; lowering holds the GIL
-    and stays serial (it happens before). XMIMIC_COMPILE_WORKERS sets the number of threads (default 8; 1 = one by one)."""
-    workers = int(os.environ.get("XMIMIC_COMPILE_WORKERS", "8"))
+    and stays serial (it happens before). XMIMIC_COMPILE_WORKERS sets the number of threads (default 2; 1 = one by one).
+    XMIMIC_COMPILE_LPT=1 (default) schedules heaviest jobs (by ``weights``, e.g. StableHLO text bytes) first;
+    XMIMIC_COMPILE_LOG=1 logs every job."""
+    workers = int(os.environ.get("XMIMIC_COMPILE_WORKERS", "2"))
+    lpt = os.environ.get("XMIMIC_COMPILE_LPT", "1") != "0" and weights is not None and len(weights) == len(jobs)
+    log_c = os.environ.get("XMIMIC_COMPILE_LOG", "0") == "1"
+    order = sorted(range(len(jobs)), key=lambda j: (-float(weights[j]), j)) if lpt else list(range(len(jobs)))
+    results = [None] * len(jobs)
+
+    def _run(idx):
+        lbl = names[idx] if (names is not None and idx < len(names)) else f"job_{idx}"
+        t0 = time.perf_counter()
+        for attempt in range(3):
+            try:
+                res = jobs[idx]()
+                break
+            except Exception as err:
+                if attempt == 2 or not _TRANSIENT_COMPILE_RE.search(str(err)):
+                    raise
+                print(f"[compile] retry {attempt + 2}/3 for {lbl}: {err!r}", flush=True)
+                time.sleep(15 * (attempt + 1))
+        dt = time.perf_counter() - t0
+        if log_c or dt >= 10.0:
+            w = f" hlo={int(weights[idx])}" if (weights is not None and idx < len(weights) and weights[idx] >= 0) else ""
+            print(f"[compile] {lbl}: {dt:.2f} s{w}", flush=True)
+        return idx, res
+
     with concurrent.futures.ThreadPoolExecutor(max(1, min(workers, len(jobs)))) as pool:
-        futures = [pool.submit(job) for job in jobs]
-        return [f.result() for f in futures]
+        futs = [pool.submit(_run, j) for j in order]
+        for fut in concurrent.futures.as_completed(futs):
+            idx, res = fut.result()
+            results[idx] = res
+    return results
 
 
 def make_unflat(template):

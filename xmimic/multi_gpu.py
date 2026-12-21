@@ -106,8 +106,9 @@ class _WalkProbe:
         return out
 from . import nets, trainer_class
 from .algorithm import flat32, widths
+from .aot_cache import AOTCache, AOTSpec
 from .config import Config
-from .runtime import RunLog, compile_all, freeze_gc, make_unflat, run_pipelined, write_json
+from .runtime import RunLog, compile_all, freeze_gc, make_unflat, patch_cross_node_jax_cache, run_pipelined, write_json
 from .sim import Sim
 
 ACTOR_KEYS = ("env", "obs_hist", "buf", "pi_b", "wm", "wm_b", "opt_wm", "step_acc", "sim_steps", "decay_at", "dec_nd", "dec_rs")
@@ -636,6 +637,7 @@ def run(cfg: Config):
         gpu = cfg.prober_gpu if cfg.prober_gpu >= 0 else (0 if layout == "FP1" else 1)
         prober = ProberProcess(cfg, gpu=gpu, packed=layout != "FP1")
     devs = jax.devices()
+    patch_cross_node_jax_cache()
     # TRACK LAYOUT, XMIMIC_DEV_MAP="a,w,l,p" (a test): the GPU index of each role of AWL / AWLP (actor, world-model learner,
     # policy learner, prober). Roles may share a GPU, for example "0,0,1,1" runs AWLP's four roles on two cards.
     dev_map = [int(x) for x in os.environ.get("XMIMIC_DEV_MAP", "").split(",") if x != ""]
@@ -1346,11 +1348,20 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     # of the pass before, the world-model GPU makes two rounds per pass. Keys, learning rates and counters are those of
     # two upstream updates. Screened as XMIMIC_ACTOR_LAG=1 + XMIMIC_PI_DELAY=2 (xm1/notes/LAYOUT_NOTES.md 13 and 14).
     pair = split and os.environ.get("XMIMIC_PAIR", "0") == "1"
+    unify_pair = pair and os.environ.get("XMIMIC_UNIFY_PAIR_GRADS", "1") != "0"
     crit2 = pair and co and devC2 is not None and devC2 != devC
     # TRACK LAYOUT generation 24, XMIMIC_PAIR_LWP=beta (ALGO, 0 = off): learner 2 computes the gradient of a pass's second
     # update at the pass-start policy plus beta times the last update step (a prediction of the policy that the update is
     # applied to), in place of the pass-start policy itself (one update old).
     lwp = float(os.environ.get("XMIMIC_PAIR_LWP", "0")) if pair else 0.0
+
+    def pair_grads(consts, c_s, pi_pk, msg_l, msg_wm, msg_c):
+        """Shared gradient stage for both pair learners (packed bf16 weights, upcast so gradient leaves stay fp32).
+        Learner 1 starts at (key, it); learner 2 starts one split and +1 ahead so both compile to one identical StableHLO."""
+        key1, k_p = jax.random.split(c_s["key"])
+        key2, _ = jax.random.split(key1)
+        g, st, crit, k_c = xm.policy_part(consts, _part_in(to32(unpack_pi(pi_pk)), msg_l, msg_wm, msg_c, c_s["it"]), k_p, msg_l["batch"], 0, cfg.pi_batch)
+        return {"key": key2, "it": c_s["it"] + 2}, g, st, {**crit, "k": k_c, "lr": xm.critic_lr(xm.lr_at(c_s["it"].astype(f32)))}
 
     def lead_grads_pair(consts, cL, msg_l, msg_wm, msg_c):
         """Learner 1, gradient stage of the pair's first update: the whole batch at the newest policy."""
@@ -1422,7 +1433,13 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     if split:
         assert co and cfg.pi_batch % 2 == 0, "AWLL needs --critic_offload 1 and an even --pi_batch"
         consts_L2 = put({"motion": consts["motion"]}, devL2)
-        c2 = put({"key": jax.random.fold_in(carry["key"], 7), "it": carry["it"]}, devL2)  # learner 1's key chain
+        _k0 = jax.random.fold_in(carry["key"], 7)
+        if unify_pair:
+            c1 = put({"key": _k0, "it": carry["it"]}, devL)
+            c2 = put({"key": jax.random.split(_k0)[0], "it": carry["it"] + 1}, devL2)
+            pi_lead = pi_pk0
+        else:
+            c2 = put({"key": _k0, "it": carry["it"]}, devL2)
         pi2 = put(pi_pk0, devL2)
         msg_c2 = put({"critic": carry["critic"], "critic_b": carry["critic_b"]}, devL2)
     warm_in = {**cA, "pi": unpack_pi(pi_w)}
@@ -1451,7 +1468,8 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
         else:
             un_l = make_unpack3(ml_t)
         if pair:  # one gradient message form for both learners, one critic message form (key and learning rate inside)
-            _, g2_t, s2_t, crit_t = jax.eval_shape(follow_grads_pair, consts_L2, c2, pi2, sds(ml_t, devL2), sds(mwm_t, devL2), msg_c2)
+            _pg = pair_grads if unify_pair else follow_grads_pair
+            _, g2_t, s2_t, crit_t = jax.eval_shape(_pg, consts_L2, c2, pi2, sds(ml_t, devL2), sds(mwm_t, devL2), msg_c2)
             un_g, un_crit = make_unpack3((g2_t, s2_t)), make_unpack3(crit_t)
         elif split:
             _a = (sds(ml_t, devL), sds(mwm_t, devL), msg_c)
@@ -1510,6 +1528,10 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
 
         if pair:
 
+            def pair_grads(consts, c_s, pi_pk, ml, mwm, mc, _f=pair_grads):
+                csn, g, st, crit = _f(consts, c_s, pi_pk, un_l(ml), un_wm(mwm), un_c(mc))
+                return csn, pack3((g, st)), (), pack3(crit)
+
             def lead_grads_pair(consts, cL, ml, mwm, mc, _f=lead_grads_pair):
                 g, st, crit = _f(consts, cL, un_l(ml), un_wm(mwm), un_c(mc))
                 return pack3((g, st)), pack3(crit)
@@ -1544,10 +1566,16 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     if pc_on:
         assert pk_on and co and (pair or not split), "XMIMIC_PACK_CARRY needs XMIMIC_PACK_MSGS=1, --critic_offload 1, and AWL / AWLP or the pair form"
         pack_cL, un_cL, _n_small = make_carry_pack(cL, int(pc_mb * 2**20))
-        if pair:
+        if pair and not unify_pair:
 
             def lead_grads_pair(consts, cLp, ml, mwm, mc, _f=lead_grads_pair):
                 return _f(consts, un_cL(cLp), ml, mwm, mc)
+
+            def pair_apply(cLp, gp, ml, _f=pair_apply):
+                res = _f(un_cL(cLp), gp, ml)
+                return (pack_cL(res[0]),) + res[1:]
+
+        elif pair:
 
             def pair_apply(cLp, gp, ml, _f=pair_apply):
                 res = _f(un_cL(cLp), gp, ml)
@@ -1602,13 +1630,17 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     assert lwp == 0 or (pk_on and not pc_on), "XMIMIC_PAIR_LWP needs XMIMIC_PACK_MSGS=1 and no XMIMIC_PACK_CARRY"
     if persist:
         assert pk_on and not pc_on and crit2, "XMIMIC_PERSIST needs two critic cards (XMIMIC_CRIT_DEV=a,b) and no XMIMIC_PACK_CARRY"
-        p_of = lambda c: {k_: c[k_] for k_ in ("pi", "key", "it")}  # noqa: E731
+        if unify_pair:
+            def pair_grads(consts, c_s, pi_pk, ml, mwm, mc, last, _f=pair_grads):
+                return _f(consts, c_s, pi_pk, ml, mwm, mc)
+        else:
+            p_of = lambda c: {k_: c[k_] for k_ in ("pi", "key", "it")}  # noqa: E731
 
-        def lead_grads_pair(consts, p, ml, mwm, mc, last, _f=lead_grads_pair):
-            return _f(consts, p, ml, mwm, mc)
+            def lead_grads_pair(consts, p, ml, mwm, mc, last, _f=lead_grads_pair):
+                return _f(consts, p, ml, mwm, mc)
 
-        def follow_grads_pair(consts, c2, pi_pk, ml, mwm, mc, last, _f=follow_grads_pair):
-            return _f(consts, c2, pi_pk, ml, mwm, mc)
+            def follow_grads_pair(consts, c2, pi_pk, ml, mwm, mc, last, _f=follow_grads_pair):
+                return _f(consts, c2, pi_pk, ml, mwm, mc)
 
     # TRACK LAYOUT, XMIMIC_FLAT_CONSTS=1: the actor programs take the leaves of ``consts`` as a flat tuple. Every call of a
     # program flattens its arguments in Python, and the MJX model (136 leaves in nested dataclasses) costs about 4 ms per
@@ -1658,55 +1690,89 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     lopts_g = {"compiler_options": {**lopts.get("compiler_options", {}), **_gx}} if _gx else lopts
     if _gx:
         print(f"XMIMIC_GRAD_XLA: the gradient stages compile with {lopts_g['compiler_options']}", flush=True)
-    jobs = [xm.make_warmup(cfg.warmup_steps).lower(consts, warm_in).compile]
-    jobs += [actor_j.lower(consts_A, cA, pi_w, n).compile for n in sched.counts]
-    jobs.append(partial(jax.jit(wm_learner, donate_argnums=(0,)).lower(cW, sds(mw_aval, devW)).compile, **lopts))
+    aot = AOTCache.from_env(xm, cfg)
+    specs, jobs, jnames, jw = [], [], [], []
+
+    def _add_job(nm, fn, *args, kw=None, dev=None, static_argnums=()):
+        jnames.append(nm)
+        if aot is not None:
+            specs.append(AOTSpec(nm, fn, args, static_argnums=static_argnums, compile_kwargs=kw, target_devices=None if dev is None else [dev]))
+            return
+        lw = fn.lower(*args)
+        try:
+            jw.append(len(lw.as_text()))
+        except Exception:
+            jw.append(0)
+        jobs.append(partial(lw.compile, **kw) if kw else lw.compile)
+
+    _add_job("warm", xm.make_warmup(cfg.warmup_steps), consts, warm_in, dev=devA)
+    for n in sched.counts:
+        _add_job(f"actor{n}", actor_j, consts_A, cA, pi_w, n, dev=devA, static_argnums=(3,))
+    _add_job("wm", jax.jit(wm_learner, donate_argnums=(0,)), cW, sds(mw_aval, devW), kw=lopts, dev=devW)
     if pair:
         assert pk_on and os.environ.get("XMIMIC_DISPATCH_THREADS", "0") == "1" and os.environ.get("XMIMIC_SPLIT_CHECK") != "1" \
             and os.environ.get("XMIMIC_PUT_ASYNC", "0") != "1" and int(os.environ.get("XMIMIC_ROLE_PROF", "0")) == 0, \
             "XMIMIC_PAIR needs XMIMIC_PACK_MSGS=1 and XMIMIC_DISPATCH_THREADS=1 (no split check, no async puts, no role profile)"
-        la, lb = (consts_L, cL, sds(ml_aval, devL), sds(mwm_aval, devL), msg_c), (consts_L2, c2, pi2, sds(ml_aval, devL2), sds(mwm_aval, devL2), msg_c2)
-        jg1, jg2 = jax.jit(lead_grads_pair), jax.jit(follow_grads_pair)
-        if persist:  # the stage's own leaves of the carry, the last results as a donated argument that is kept though unread
-            la = (consts_L, p_of(cL)) + la[2:]
-            gp_aval, crit_aval = jax.eval_shape(lead_grads_pair, *la, None)
-            _, g2p_aval, _, cr2_aval = jax.eval_shape(follow_grads_pair, *lb, None)
-            la, lb = la + (sds((gp_aval, crit_aval), devL),), lb + (sds((g2p_aval, cr2_aval), devL2),)
-            jg1 = jax.jit(lead_grads_pair, donate_argnums=(5,), keep_unused=True)
-            jg2 = jax.jit(follow_grads_pair, donate_argnums=(1, 6), keep_unused=True)
+        if unify_pair:
+            la = (consts_L, c1, pi_lead, sds(ml_aval, devL), sds(mwm_aval, devL), msg_c)
+            lb = (consts_L2, c2, pi2, sds(ml_aval, devL2), sds(mwm_aval, devL2), msg_c2)
+            jg1 = jax.jit(pair_grads, donate_argnums=(1,))
+            jg2 = jax.jit(pair_grads, donate_argnums=(1,))
+            if persist:
+                _, g2p_aval, _, cr2_aval = jax.eval_shape(pair_grads, *lb, None)
+                gp_aval, crit_aval = g2p_aval, cr2_aval
+                la, lb = la + (sds((gp_aval, crit_aval), devL),), lb + (sds((g2p_aval, cr2_aval), devL2),)
+                jg1 = jax.jit(pair_grads, donate_argnums=(1, 6), keep_unused=True)
+                jg2 = jax.jit(pair_grads, donate_argnums=(1, 6), keep_unused=True)
+            else:
+                _, gp_aval, _, crit_aval = jax.eval_shape(pair_grads, *la)
         else:
-            gp_aval, crit_aval = jax.eval_shape(lead_grads_pair, *la)
-        jobs.append(partial(jg1.lower(*la).compile, **lopts_g))
+            la, lb = (consts_L, cL, sds(ml_aval, devL), sds(mwm_aval, devL), msg_c), (consts_L2, c2, pi2, sds(ml_aval, devL2), sds(mwm_aval, devL2), msg_c2)
+            jg1, jg2 = jax.jit(lead_grads_pair), jax.jit(follow_grads_pair)
+            if persist:  # the stage's own leaves of the carry, the last results as a donated argument that is kept though unread
+                la = (consts_L, p_of(cL)) + la[2:]
+                gp_aval, crit_aval = jax.eval_shape(lead_grads_pair, *la, None)
+                _, g2p_aval, _, cr2_aval = jax.eval_shape(follow_grads_pair, *lb, None)
+                la, lb = la + (sds((gp_aval, crit_aval), devL),), lb + (sds((g2p_aval, cr2_aval), devL2),)
+                jg1 = jax.jit(lead_grads_pair, donate_argnums=(5,), keep_unused=True)
+                jg2 = jax.jit(follow_grads_pair, donate_argnums=(1, 6), keep_unused=True)
+            else:
+                gp_aval, crit_aval = jax.eval_shape(lead_grads_pair, *la)
+        _add_job("grads1", jg1, *la, kw=lopts_g, dev=devL)
         if crit2:
-            jobs.append(partial(jax.jit(crit_learner_x).lower(consts_W, cC, sds(crit_aval, devC)).compile, **lopts))
+            _add_job("crit1", jax.jit(crit_learner_x), consts_W, cC, sds(crit_aval, devC), kw=lopts, dev=devC)
         else:
-            jobs.append(partial(jax.jit(crit_learner, donate_argnums=(1,)).lower(consts_W, cC, sds(crit_aval, devC)).compile, **lopts))
-        jobs.append(partial(jg2.lower(*lb).compile, **lopts_g))
-        jobs.append(partial(jax.jit(pair_apply).lower(cL, sds(gp_aval, devL), sds(ml_aval, devL)).compile, **lopts))
+            _add_job("crit1", jax.jit(crit_learner, donate_argnums=(1,)), consts_W, cC, sds(crit_aval, devC), kw=lopts, dev=devC)
+        _add_job("grads2", jg2, *lb, kw=lopts_g, dev=devL2)
+        _add_job("apply", jax.jit(pair_apply), cL, sds(gp_aval, devL), sds(ml_aval, devL), kw=lopts, dev=devL)
         if crit2:  # the same fit compiled for the second critic GPU (the last job of the pair form: the indices above stay)
-            jobs.append(partial(jax.jit(crit_learner_x).lower(consts_W2, sds(cC, devC2), sds(crit_aval, devC2)).compile, **lopts))
+            _add_job("crit2", jax.jit(crit_learner_x), consts_W2, sds(cC, devC2), sds(crit_aval, devC2), kw=lopts, dev=devC2)
     elif split:
         la, lb = (consts_L, cL, sds(ml_aval, devL), sds(mwm_aval, devL), msg_c), (consts_L2, c2, pi2, sds(ml_aval, devL2), sds(mwm_aval, devL2), msg_c2)
         g_aval, st_aval, crit_aval = jax.eval_shape(lead_grads, *la)
         _, g2_aval, s2_aval, crit2_aval = jax.eval_shape(follow_grads, *lb)
-        jobs.append(partial(jax.jit(lead_grads).lower(*la).compile, **lopts))
-        jobs.append(partial(jax.jit(crit_learner2, donate_argnums=(1,)).lower(consts_W, cC, sds(crit_aval, devC), sds(crit2_aval, devC)).compile, **lopts))
-        jobs.append(partial(jax.jit(follow_grads).lower(*lb).compile, **lopts))
+        _add_job("grads1", jax.jit(lead_grads), *la, kw=lopts, dev=devL)
+        _add_job("crit", jax.jit(crit_learner2, donate_argnums=(1,)), consts_W, cC, sds(crit_aval, devC), sds(crit2_aval, devC), kw=lopts, dev=devC)
+        _add_job("grads2", jax.jit(follow_grads), *lb, kw=lopts, dev=devL2)
         gL, sL_ = sds(g_aval, devL), sds(st_aval, devL)
-        jobs.append(partial(jax.jit(lead_apply).lower(cL, gL, sds(g2_aval, devL), sL_, sds(s2_aval, devL), sds(ml_aval, devL)).compile, **lopts))
+        _add_job("apply", jax.jit(lead_apply), cL, gL, sds(g2_aval, devL), sL_, sds(s2_aval, devL), sds(ml_aval, devL), kw=lopts, dev=devL)
         if os.environ.get("XMIMIC_SPLIT_CHECK") == "1":
-            jobs.append(partial(jax.jit(split_check).lower(*la).compile, **lopts))
+            _add_job("split_check", jax.jit(split_check), *la, kw=lopts, dev=devL)
     elif co:
-        jobs.append(partial(jax.jit(pol_learner_co, donate_argnums=(1,)).lower(consts_L, cL, sds(ml_aval, devL), sds(mwm_aval, devL),
-                                                                             msg_c).compile, **lopts))  # fmt: skip
+        _add_job("pol", jax.jit(pol_learner_co, donate_argnums=(1,)), consts_L, cL, sds(ml_aval, devL), sds(mwm_aval, devL), msg_c, kw=lopts, dev=devL)
         crit_aval = jax.eval_shape(pol_learner_co, consts_L, cL, sds(ml_aval, devL), sds(mwm_aval, devL), msg_c)[4]
-        jobs.append(partial(jax.jit(crit_learner, donate_argnums=(1,)).lower(consts_W, cC, sds(crit_aval, devC)).compile, **lopts))
+        _add_job("crit", jax.jit(crit_learner, donate_argnums=(1,)), consts_W, cC, sds(crit_aval, devC), kw=lopts, dev=devC)
     else:
-        jobs.append(partial(jax.jit(pol_learner, donate_argnums=(1,)).lower(consts_L, cL, sds(ml_aval, devL), sds(mwm_aval, devL)).compile,
-                            **lopts))  # fmt: skip
+        _add_job("pol", jax.jit(pol_learner, donate_argnums=(1,)), consts_L, cL, sds(ml_aval, devL), sds(mwm_aval, devL), kw=lopts, dev=devL)
     if prober is not None:
-        jobs.append(prober.compile_job(jax.eval_shape(pack, avg_t0)))
-    out = compile_all(jobs)
+        pj = prober.compile_job(jax.eval_shape(pack, avg_t0))
+        jnames.append("prober")
+        if aot is not None:
+            specs.append(pj)
+        else:
+            jw.append(0)
+            jobs.append(pj)
+    out = aot.compile_specs(specs) if aot is not None else compile_all(jobs, names=jnames, weights=jw)
     k = len(sched.counts)
     if os.environ.get("XMIMIC_WALK_PROBE", "0") == "1":  # TRACK LAYOUT generation 12: see _WalkProbe (program numbers = the order of ``jobs``)
         import atexit
@@ -1733,9 +1799,14 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
         check_c = out[6 + k] if os.environ.get("XMIMIC_SPLIT_CHECK") == "1" else None
     if persist:
         hold = _Holders()
-        for n_, t_, d_ in (("P", p_of(cL), devL), ("l", ml_aval, devL), ("m", mwm_aval, devL), ("c", msg_c, devL),
-                           ("Q", pi2, devL2), ("L", ml_aval, devL2), ("M", mwm_aval, devL2), ("C", msg_c2, devL2),
-                           ("K0", cr2_aval, devL2), ("K1", cr2_aval, devL2)):  # fmt: skip
+        _h_items = (
+            (("p1", pi_lead, devL),) if unify_pair else (("P", p_of(cL), devL),)
+        ) + (
+            ("l", ml_aval, devL), ("m", mwm_aval, devL), ("c", msg_c, devL),
+            ("Q", pi2, devL2), ("L", ml_aval, devL2), ("M", mwm_aval, devL2), ("C", msg_c2, devL2),
+            ("K0", cr2_aval, devL2), ("K1", cr2_aval, devL2),
+        )
+        for n_, t_, d_ in _h_items:
             hold.make(n_, t_, d_)
         z_ = lambda a_, d_: jax.tree.map(lambda s_: jax.device_put(np.zeros(s_.shape, s_.dtype), d_), a_)  # noqa: E731
         last = {1: z_((gp_aval, crit_aval), devL), 2: z_((g2p_aval, cr2_aval), devL2)}
@@ -1769,8 +1840,17 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     def _touch_l1():
         fresh = lambda t: jax.device_put(t, devL, may_alias=False) if t is cL else jax.device_put(t, devC, may_alias=False)  # noqa: E731  (a donated argument gets a device copy: no program)
         zl, zm = _zeros(ml_aval, devL), _zeros(mwm_aval, devL)
-        if persist:  # through the holders, into the buffers of the first real call
+        if persist and unify_pair:
+            o_ = _touch_run("gradient stage 1", pol_c, consts_L, jax.device_put(c1, devL, may_alias=False), hold("p1", pi_lead),
+                            hold("l", zl), hold("m", zm), hold("c", msg_c), last[1])
+            last[1], gp, crit = (o_[1], o_[3]), o_[1], o_[3]
+            _touch_run("update stage", la_c, cL, gp, zl)
+        elif persist:  # through the holders, into the buffers of the first real call
             gp, crit = last[1] = _touch_run("gradient stage 1", pol_c, consts_L, hold("P", p_of(cL)), hold("l", zl), hold("m", zm), hold("c", msg_c), last[1])
+            _touch_run("update stage", la_c, cL, gp, zl)
+        elif pair and unify_pair:
+            o_ = _touch_run("gradient stage 1", pol_c, consts_L, jax.device_put(c1, devL, may_alias=False), pi_lead, zl, zm, msg_c)
+            gp, crit = o_[1], o_[3]
             _touch_run("update stage", la_c, cL, gp, zl)
         elif pair:
             gp, crit = _touch_run("gradient stage 1", pol_c, consts_L, cL, zl, zm, msg_c)
@@ -2361,9 +2441,15 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
             if not p_serial:
                 f2 = exL2.submit(l2_round, pi2, msg_l2b, msg_wm2, msg_c2)  # learner 2: gradient of update it+1
             gc0 = time.thread_time()
-            if persist:  # learner 1: gradient of update it, every buffer at its old address
+            if persist and unify_pair:  # learner 1: unified pair_grads, every buffer at its old address
+                wait_done(last[1])  # (4)
+                c1, gp1, _, crit_a = pol_c(consts_L, c1, hold("p1", pi_lead), hold("l", msg_l), hold("m", msg_wm), hold("c", msg_c), last[1])
+                last[1] = (gp1, crit_a)
+            elif persist:  # learner 1: gradient of update it, every buffer at its old address
                 wait_done(last[1])  # (4)
                 gp1, crit_a = last[1] = pol_c(consts_L, hold("P", p_of(cL)), hold("l", msg_l), hold("m", msg_wm), hold("c", msg_c), last[1])
+            elif unify_pair:
+                c1, gp1, _, crit_a = pol_c(consts_L, c1, pi_lead, msg_l, msg_wm, msg_c)
             else:
                 gp1, crit_a = pol_c(consts_L, cL, msg_l, msg_wm, msg_c)  # learner 1: gradient of update it
             host_p["grad_cpu"].append(time.thread_time() - gc0)
@@ -2390,6 +2476,8 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
             p5 = pc()
             o2_ = la_c(cL, g2_d[0], msg_lb)  # update it+1 (its gradient is one update old, or at the predicted policy)
             cL, pi_new, avg_new, sL = o2_[:4]
+            if unify_pair:
+                pi_lead = pi_new
             p6 = pc()
             if p_prof:
                 jax.block_until_ready(pi_new)
