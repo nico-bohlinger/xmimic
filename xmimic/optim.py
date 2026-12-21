@@ -69,26 +69,27 @@ def _normuon(upd):
     return upd * (rms_all / rms_col)
 
 
-def step(params, grads, state, mask, lr, betas=(0.9, 0.999), eps: float = 1e-8, momentum: float = 0.95, ok=None, unit: int = 0, ns_steps: int = 5, ns_polar: int = 0, normuon: bool = False):
-    """One MuonAdam step (Adam only where mask is all False). lr may be a traced scalar."""
+def step(params, grads, state, mask, lr, betas=(0.9, 0.999), eps: float = 1e-8, momentum: float = 0.95, ok=None, unit: int = 0, ns_steps: int = 5, ns_polar: int = 0, normuon: bool = False, wd: float = 0.0):
+    """One MuonAdam step (Adam only where mask is all False). lr may be a traced scalar. wd > 0 applies decoupled weight decay on 2D weights."""
     b1, b2 = betas
     t = state["t"] + 1
     bc1, bc2 = 1 - b1**t.astype(jnp.float32), 1 - b2**t.astype(jnp.float32)
 
     def leaf(p, g, s, m):
+        p_dec = p * (1.0 - lr * wd) if (wd > 0.0 and p.ndim == 2) else p
         if m:
             buf = momentum * s["buf"] + (1 - momentum) * g
             upd = newton_schulz(g + momentum * (buf - g), steps=ns_steps, polar=ns_polar).astype(jnp.float32)
             if normuon:
                 upd = _normuon(upd)
             ratio = 0.2 * max(p.shape[0], p.shape[1]) ** 0.5
-            p1 = p - lr * ratio * upd
+            p1 = p_dec - lr * ratio * upd
             if unit:  # TRACK NN: back to the start norm of torch's default init, sqrt(out / 3)
                 p1 = p1 * ((p.shape[1] / 3.0) ** 0.5 / jnp.linalg.norm(p1))
             return p1, {"buf": buf}
         mm = b1 * s["m"] + (1 - b1) * g
         vv = b2 * s["v"] + (1 - b2) * g * g
-        return p - (lr / bc1) * mm / (jnp.sqrt(vv) / jnp.sqrt(bc2) + eps), {"m": mm, "v": vv}
+        return p_dec - (lr / bc1) * mm / (jnp.sqrt(vv) / jnp.sqrt(bc2) + eps), {"m": mm, "v": vv}
 
     flat_p, tdef = jax.tree.flatten(params)
     flat_g = tdef.flatten_up_to(grads)

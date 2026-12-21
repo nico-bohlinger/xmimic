@@ -457,7 +457,7 @@ extern "C" __global__ void xm_rms_silu_bwdg_v8(const u16* __restrict__ da, const
 }
 )KS";
 
-struct Mod { CUfunction bwd[4], red, stack, sfwd, sbwd, swmfwd, swmbwd, rfwd, rbwd, rbwdg, rfwd1, rbwd1, rbwdg1, rfwd384, rbwd384, rbwdg384, rfwdv8, rbwdv8, rbwdgv8; };
+struct Mod { CUfunction bwd[4], red, stack, sfwd, sbwd, swmfwd, swmbwd, sfwd_sd, sbwd_sd, swmfwd_sd, swmbwd_sd, rfwd, rbwd, rbwdg, rfwd1, rbwd1, rbwdg1, rfwd384, rbwd384, rbwdg384, rfwdv8, rbwdv8, rbwdgv8; };
 static std::mutex MU;
 static std::map<CUcontext, Mod> MODS;
 static std::string PTX, PTX_STEP, ERR;
@@ -529,7 +529,9 @@ static const Mod* get_mod() {
       cuModuleGetFunction(&md.rbwdv8, m, "xm_rms_silu_bwd_v8") != CUDA_SUCCESS ||
       cuModuleGetFunction(&md.rbwdgv8, m, "xm_rms_silu_bwdg_v8") != CUDA_SUCCESS) { ERR = "xmk: cuModuleGetFunction failed (rms bwdg/w1/v8)"; return nullptr; }
   if (cuModuleGetFunction(&md.sfwd, ms, "xm_step_fwd") != CUDA_SUCCESS || cuModuleGetFunction(&md.sbwd, ms, "xm_step_bwd") != CUDA_SUCCESS ||
-      cuModuleGetFunction(&md.swmfwd, ms, "xm_step_wm_fwd") != CUDA_SUCCESS || cuModuleGetFunction(&md.swmbwd, ms, "xm_step_wm_bwd") != CUDA_SUCCESS) {
+      cuModuleGetFunction(&md.swmfwd, ms, "xm_step_wm_fwd") != CUDA_SUCCESS || cuModuleGetFunction(&md.swmbwd, ms, "xm_step_wm_bwd") != CUDA_SUCCESS ||
+      cuModuleGetFunction(&md.sfwd_sd, ms, "xm_step_sd_fwd") != CUDA_SUCCESS || cuModuleGetFunction(&md.sbwd_sd, ms, "xm_step_sd_bwd") != CUDA_SUCCESS ||
+      cuModuleGetFunction(&md.swmfwd_sd, ms, "xm_step_wm_sd_fwd") != CUDA_SUCCESS || cuModuleGetFunction(&md.swmbwd_sd, ms, "xm_step_wm_sd_bwd") != CUDA_SUCCESS) {
     ERR = "xmk: cuModuleGetFunction failed (step kernels)"; return nullptr;
   }
   return &(MODS[ctx] = md);
@@ -697,6 +699,102 @@ static ffi::Error StepWmBwdImpl(CUstream stream, ffi::AnyBuffer X, ffi::AnyBuffe
 }
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(XmStepWmBwd, StepWmBwdImpl,
+                              ffi::Ffi::Bind()
+                                  .Ctx<ffi::PlatformStream<CUstream>>()
+                                  .Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>()
+                                  .Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>());
+
+static ffi::Error StepSdFwdImpl(CUstream stream, ffi::AnyBuffer X, ffi::AnyBuffer Y, ffi::AnyBuffer A, ffi::AnyBuffer RR, ffi::AnyBuffer NZ, ffi::AnyBuffer DQ0,
+                                ffi::AnyBuffer C, ffi::Result<ffi::AnyBuffer> X1, ffi::Result<ffi::AnyBuffer> O, ffi::Result<ffi::AnyBuffer> FT) {
+  auto dx = X.dimensions();
+  if (dx.size() != 2 || dx[1] != SW_X) return ffi::Error::InvalidArgument("xm_step_sd_fwd: X must be (B,76)");
+  int B = (int)dx[0];
+  if (!rows_of(Y, B, SW_Y) || !rows_of(A, B, SW_A) || !rows_of(RR, B, 9) || !rows_of(NZ, B, SW_O) || !rows_of(DQ0, B, SW_A) || !rows_of(C, 1, SW_C) ||
+      !rows_of(*X1, B, SW_X) || !rows_of(*O, B, SW_O) || !rows_of(*FT, B, SW_F))
+    return ffi::Error::InvalidArgument("xm_step_sd_fwd: operand shapes or types do not match");
+  const Mod* m = get_mod();
+  if (m == nullptr) return ffi::Error::Internal(ERR);
+  void *a0 = X.untyped_data(), *a1 = Y.untyped_data(), *a2 = A.untyped_data(), *a3 = RR.untyped_data(), *a4 = NZ.untyped_data(), *a5 = DQ0.untyped_data(),
+       *a6 = C.untyped_data(), *o0 = X1->untyped_data(), *o1 = O->untyped_data(), *o2 = FT->untyped_data();
+  void* args[] = {&a0, &a1, &a2, &a3, &a4, &a5, &a6, &o0, &o1, &o2, &B};
+  if (cuLaunchKernel(m->sfwd_sd, KSTEP_SD_FWD_GRID(B), 1, KSTEP_SD_FWD_TB, 1, 1, 0, stream, args, nullptr) != CUDA_SUCCESS)
+    return ffi::Error::Internal("xm_step_sd_fwd: launch failed");
+  return ffi::Error::Success();
+}
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(XmStepSdFwd, StepSdFwdImpl,
+                              ffi::Ffi::Bind()
+                                  .Ctx<ffi::PlatformStream<CUstream>>()
+                                  .Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>()
+                                  .Arg<ffi::AnyBuffer>()
+                                  .Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>());
+
+static ffi::Error StepSdBwdImpl(CUstream stream, ffi::AnyBuffer X, ffi::AnyBuffer Y, ffi::AnyBuffer RR, ffi::AnyBuffer C, ffi::AnyBuffer GX1, ffi::AnyBuffer GO,
+                                ffi::AnyBuffer GFT, ffi::Result<ffi::AnyBuffer> GX, ffi::Result<ffi::AnyBuffer> GY, ffi::Result<ffi::AnyBuffer> GA) {
+  auto dx = X.dimensions();
+  if (dx.size() != 2 || dx[1] != SW_X) return ffi::Error::InvalidArgument("xm_step_sd_bwd: X must be (B,76)");
+  int B = (int)dx[0];
+  if (!rows_of(Y, B, SW_Y) || !rows_of(RR, B, 9) || !rows_of(C, 1, SW_C) || !rows_of(GX1, B, SW_X) || !rows_of(GO, B, SW_O) || !rows_of(GFT, B, SW_F) ||
+      !rows_of(*GX, B, SW_X) || !rows_of(*GY, B, SW_Y) || !rows_of(*GA, B, SW_A))
+    return ffi::Error::InvalidArgument("xm_step_sd_bwd: operand shapes or types do not match");
+  const Mod* m = get_mod();
+  if (m == nullptr) return ffi::Error::Internal(ERR);
+  void *a0 = X.untyped_data(), *a1 = Y.untyped_data(), *a2 = RR.untyped_data(), *a3 = C.untyped_data(), *a4 = GX1.untyped_data(), *a5 = GO.untyped_data(),
+       *a6 = GFT.untyped_data(), *o0 = GX->untyped_data(), *o1 = GY->untyped_data(), *o2 = GA->untyped_data();
+  void* args[] = {&a0, &a1, &a2, &a3, &a4, &a5, &a6, &o0, &o1, &o2, &B};
+  if (cuLaunchKernel(m->sbwd_sd, KSTEP_SD_BWD_GRID(B), 1, KSTEP_SD_BWD_TB, 1, 1, 0, stream, args, nullptr) != CUDA_SUCCESS)
+    return ffi::Error::Internal("xm_step_sd_bwd: launch failed");
+  return ffi::Error::Success();
+}
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(XmStepSdBwd, StepSdBwdImpl,
+                              ffi::Ffi::Bind()
+                                  .Ctx<ffi::PlatformStream<CUstream>>()
+                                  .Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>()
+                                  .Arg<ffi::AnyBuffer>()
+                                  .Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>());
+
+static ffi::Error StepWmSdFwdImpl(CUstream stream, ffi::AnyBuffer X, ffi::AnyBuffer Y, ffi::AnyBuffer C,
+                                  ffi::Result<ffi::AnyBuffer> X1, ffi::Result<ffi::AnyBuffer> FT) {
+  auto dx = X.dimensions();
+  if (dx.size() != 2 || dx[1] != SW_X) return ffi::Error::InvalidArgument("xm_step_wm_sd_fwd: X must be (B,76)");
+  int B = (int)dx[0];
+  if (!rows_of(Y, B, SW_Y) || !rows_of(C, 1, SW_C) || !rows_of(*X1, B, SW_X) || !rows_of(*FT, B, SW_F))
+    return ffi::Error::InvalidArgument("xm_step_wm_sd_fwd: operand shapes or types do not match");
+  const Mod* m = get_mod();
+  if (m == nullptr) return ffi::Error::Internal(ERR);
+  void *a0 = X.untyped_data(), *a1 = Y.untyped_data(), *a2 = C.untyped_data(), *o0 = X1->untyped_data(), *o1 = FT->untyped_data();
+  void* args[] = {&a0, &a1, &a2, &o0, &o1, &B};
+  if (cuLaunchKernel(m->swmfwd_sd, KSTEP_SD_WM_FWD_GRID(B), 1, KSTEP_SD_WM_FWD_TB, 1, 1, 0, stream, args, nullptr) != CUDA_SUCCESS)
+    return ffi::Error::Internal("xm_step_wm_sd_fwd: launch failed");
+  return ffi::Error::Success();
+}
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(XmStepWmSdFwd, StepWmSdFwdImpl,
+                              ffi::Ffi::Bind()
+                                  .Ctx<ffi::PlatformStream<CUstream>>()
+                                  .Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>()
+                                  .Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>());
+
+static ffi::Error StepWmSdBwdImpl(CUstream stream, ffi::AnyBuffer X, ffi::AnyBuffer Y, ffi::AnyBuffer C, ffi::AnyBuffer GX1, ffi::AnyBuffer GFT,
+                                  ffi::Result<ffi::AnyBuffer> GX, ffi::Result<ffi::AnyBuffer> GY) {
+  auto dx = X.dimensions();
+  if (dx.size() != 2 || dx[1] != SW_X) return ffi::Error::InvalidArgument("xm_step_wm_sd_bwd: X must be (B,76)");
+  int B = (int)dx[0];
+  if (!rows_of(Y, B, SW_Y) || !rows_of(C, 1, SW_C) || !rows_of(GX1, B, SW_X) || !rows_of(GFT, B, SW_F) ||
+      !rows_of(*GX, B, SW_X) || !rows_of(*GY, B, SW_Y))
+    return ffi::Error::InvalidArgument("xm_step_wm_sd_bwd: operand shapes or types do not match");
+  const Mod* m = get_mod();
+  if (m == nullptr) return ffi::Error::Internal(ERR);
+  void *a0 = X.untyped_data(), *a1 = Y.untyped_data(), *a2 = C.untyped_data(), *a3 = GX1.untyped_data(), *a4 = GFT.untyped_data(),
+       *o0 = GX->untyped_data(), *o1 = GY->untyped_data();
+  void* args[] = {&a0, &a1, &a2, &a3, &a4, &o0, &o1, &B};
+  if (cuLaunchKernel(m->swmbwd_sd, KSTEP_SD_WM_BWD_GRID(B), 1, KSTEP_SD_WM_BWD_TB, 1, 1, 0, stream, args, nullptr) != CUDA_SUCCESS)
+    return ffi::Error::Internal("xm_step_wm_sd_bwd: launch failed");
+  return ffi::Error::Success();
+}
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(XmStepWmSdBwd, StepWmSdBwdImpl,
                               ffi::Ffi::Bind()
                                   .Ctx<ffi::PlatformStream<CUstream>>()
                                   .Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>()

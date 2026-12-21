@@ -46,11 +46,25 @@ def unflatten_state(x):
     return x[..., 0:3], quat_to_mat(x[..., 3:7]), x[..., 7:10], x[..., 10:13], x[..., 13 : 13 + J], x[..., 13 + J :]
 
 
-def invariant_features(S):
-    """Heading- and position-invariant state: height, tilt (6D), body-frame velocities, joints."""
+def st_sigmoid(x, temp_f: float, temp_b: float):
+    """Straight-through forward-sharp / backward-smooth sigmoid (ref XOmnia v9.19e32)."""
+    pf = jax.lax.stop_gradient(jax.nn.sigmoid(x / temp_f))
+    pb = jax.nn.sigmoid(x / temp_b)
+    return pf + (pb - jax.lax.stop_gradient(pb))
+
+
+def invariant_features(S, strapdown: bool = False):
+    """Heading- and position-invariant state: height, tilt (6D), body-frame velocities, joints.
+    When strapdown=True, uses C^inf singularity-free body-frame gravity [R20, R21, 0, R22, 0, 0]
+    (exact same shape & sagittal mirror sign (+1,-1,-1,+1,+1,-1) as 6D tilt)."""
     p, R, v, w, q, qd = S
     Rt = tr3(R)
-    return jnp.concatenate((p[..., 2:3], mat_to_6d(mm3(tr3(yaw_mat(R)), R)), mv3(Rt, v), mv3(Rt, w), q, qd), -1)
+    if strapdown:
+        z0 = jnp.zeros_like(R[..., 2, 0])
+        ori6 = jnp.stack((R[..., 2, 0], R[..., 2, 1], z0, R[..., 2, 2], z0, z0), -1)
+    else:
+        ori6 = mat_to_6d(mm3(tr3(yaw_mat(R)), R))
+    return jnp.concatenate((p[..., 2:3], ori6, mv3(Rt, v), mv3(Rt, w), q, qd), -1)
 
 
 class MDP:
@@ -199,14 +213,22 @@ class MDP:
         """Cosine of the rotation angle between the robot's root and the reference root."""
         return ((motion.root_R[f] * R).sum((-1, -2)) - 1.0) / 2.0
 
-    def soft_termination(self, motion, S, f, tz: float = 0.02, tt: float = 0.04, rot=0.0, tr: float = 0.04):
-        """A differentiable termination probability for imagined rollouts (sigmoids around the hard thresholds)."""
+    def soft_termination(self, motion, S, f, tz: float = 0.02, tt: float = 0.04, rot=0.0, tr: float = 0.04, st_term: bool = False, st_sharp: float = 0.25):
+        """A differentiable termination probability for imagined rollouts (sigmoids around the hard thresholds).
+        When st_term=True, evaluates sharper forward sigmoid (temp_f = st_sharp * temp_b) with smooth backward slope."""
         p, R = S[0], S[1]
         e_z = jnp.abs(motion.root_p[f][..., 2] - p[..., 2])
         e_tilt = jnp.abs(motion.root_R[f][..., 2, 2] - R[..., 2, 2])
-        alive = (1 - jax.nn.sigmoid((e_z - TERM_HEIGHT) / tz)) * (1 - jax.nn.sigmoid((e_tilt - TERM_TILT) / tt))
+        if st_term:
+            sz = st_sigmoid(e_z - TERM_HEIGHT, tz * st_sharp, tz)
+            st = st_sigmoid(e_tilt - TERM_TILT, tt * st_sharp, tt)
+        else:
+            sz = jax.nn.sigmoid((e_z - TERM_HEIGHT) / tz)
+            st = jax.nn.sigmoid((e_tilt - TERM_TILT) / tt)
+        alive = (1 - sz) * (1 - st)
         if not (isinstance(rot, float) and rot == 0.0):  # TRACK XSLAYOUT: the same extra rule as termination(rot), in cosine units
-            alive = alive * (1 - jnp.where(rot > 0.0, jax.nn.sigmoid((jnp.cos(rot) - self.rot_cos(motion, R, f)) / tr), 0.0))
+            sr = st_sigmoid(jnp.cos(rot) - self.rot_cos(motion, R, f), tr * st_sharp, tr) if st_term else jax.nn.sigmoid((jnp.cos(rot) - self.rot_cos(motion, R, f)) / tr)
+            alive = alive * (1 - jnp.where(rot > 0.0, sr, 0.0))
         return 1 - alive
 
     def critic_features(self, motion, S, f, xi_n):

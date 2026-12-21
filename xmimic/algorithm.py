@@ -24,7 +24,7 @@ from . import buffer as rb
 from . import nabla_fast, nets, optim, sym
 from .config import Config
 from .kin import Kinematics
-from .mdp import MDP, flatten_state, inv_dim, obs_dim, state_dim, unflatten_state
+from .mdp import MAX_STEP_REWARD, MDP, flatten_state, inv_dim, obs_dim, state_dim, unflatten_state
 from .model import load_model
 from .motion import CONTROL_DT, GOAL_Q_OFFSET, load_motion
 from .self_col import SelfCollision
@@ -144,6 +144,8 @@ class XMimic:
     """The model, the motion library, the simulators and every step of the training iteration as jittable functions."""
 
     sym = None  # INTEGRATE generation 10: class default of NN_05's mirror maps, for trainers built without __init__ (tests/harness.py)
+    _critic_hlg = False  # class default for trainers built without __init__ (tests/harness.py)
+    _critic_vlim = 10.0
 
     def __init__(self, cfg: Config, probes: bool | None = None):
         """``probes``: build the in-loop probe simulator (default: whenever cfg.eprobe_share > 0). The multi-GPU layouts
@@ -179,7 +181,9 @@ class XMimic:
         self.wm_out = 12 + 2 * J
         self.ref = (GOAL_Q_OFFSET, np.asarray(meta["default_joint_pos"], np.float32), np.asarray(meta["action_scale"], np.float32))
         self.mirror = Mirror(meta["joint_names"], self.layout, meta=meta, mj_model=self.mj_model)
-        self.sym = sym.build(self) if (c.pi_sym or c.wm_sym) else None  # TRACK NN: mirror maps of the tied networks
+        self.sym = sym.build(self) if (c.pi_sym or c.wm_sym or c.critic_sym) else None  # TRACK NN: mirror maps of the tied networks
+        self._critic_hlg = bool(c.critic_hlg)
+        self._critic_vlim = float(c.critic_hlg_vlim) if c.critic_hlg_vlim > 0.0 else float(MAX_STEP_REWARD / (1.0 - c.gamma))
         self.err_floor = np.concatenate([np.full((n,), v, np.float32) for n, v in ERR_FLOOR_PARTS]
                                         + [np.full((J,), 3e-3, np.float32), np.full((J,), 5e-2, np.float32)])  # fmt: skip
         self.n_mirror = int(c.wm_batch * c.wm_mirror)
@@ -217,7 +221,10 @@ class XMimic:
         pi, pi_b = nets.pi_init(ks[1], self.obs_dim, self.goal_dim, J, c.hist, z_dim=c.z_dim, enc_hidden=widths(c.enc_hidden),
                                 dec_hidden=widths(c.dec_hidden), norm=c.pi_norm, out_gain=c.pi_out_gain)  # fmt: skip
         wm, wm_b = nets.wm_init(ks[2], self.wm_in, self.wm_out, widths(c.wm_hidden), norm=c.wm_norm)
-        critic, critic_b = nets.critic_init(ks[3], self.critic_in, norm=c.critic_norm)
+        critic, critic_b = nets.critic_init(ks[3], self.critic_in, norm=c.critic_norm, hidden=widths(c.critic_hidden),
+                                            out_dim=(c.critic_hlg_atoms if self._critic_hlg else 1),
+                                            hlg_zero_init=bool(c.critic_hlg_zero_init),
+                                            hlg_v_min=-self._critic_vlim, hlg_v_max=self._critic_vlim, hlg_sigma=c.critic_hlg_sigma)  # fmt: skip
         if self.sym is not None:  # TRACK NN: tied start weights (the variance of the default init is kept)
             if os.environ.get("XMIMIC_SYM_CHECK", "1") != "0":
                 sym.check(self, self.sym)
@@ -225,6 +232,8 @@ class XMimic:
                 pi = sym.proj_tree(pi, self.sym["pi"], init=True)
             if c.wm_sym:
                 wm = sym.proj_tree(wm, self.sym["wm"], init=True)
+            if c.critic_sym:
+                critic = sym.proj_tree(critic, self.sym["critic"], init=True)
         self.pi_mask = {"enc": nets.muon_mask(pi["enc"]), "dec": nets.muon_mask(pi["dec"])}
         self.wm_mask = {"net": nets.muon_mask(wm["net"])}
         self.critic_mask = {"net": nets.muon_mask(critic["net"])} if self.cfg.critic_muon else jax.tree.map(lambda _: False, critic)
@@ -246,6 +255,8 @@ class XMimic:
         if os.environ.get("XMIMIC_PI_DELAY", "0") in ("1", "2"):  # TRACK LAYOUT test (ALGO): gradient at the policy before the last update
             assert c.learner == "fast", "XMIMIC_PI_DELAY needs the fast learner"
             carry["opt_pi"] = {**carry["opt_pi"], "pi_old": jax.tree.map(jnp.copy, pi)}
+        if c.wspace_std > 0.0:
+            carry["wspace_dw"] = jnp.zeros((c.num_envs, widths(c.dec_hidden)[-1], J), jnp.bfloat16)
         consts = {"motion": self.motion, "model": model_b}
         if self.probes:
             model_p, pst = self.penv.init(ks[5], self.motion)
@@ -306,13 +317,42 @@ class XMimic:
             pi_b = {"obs_norm": nets.rn_update(carry["pi_b"]["obs_norm"], o), "goal_norm": nets.rn_update(carry["pi_b"]["goal_norm"], g)}
         if c.pi_sym and pk is None:  # TRACK NN: mirror-symmetric normalizer statistics
             pi_b = {"obs_norm": sym.rn(pi_b["obs_norm"], self.sym["obs"]), "goal_norm": sym.rn(pi_b["goal_norm"], self.sym["goal"])}
-        a = nets.pi_apply(carry["pi"], pi_b, oh_pi, g, self.ref)
-        a = jnp.clip(a + c.action_noise * jax.random.normal(k_act, a.shape), -20, 20)
+        if c.wspace_std > 0.0:
+            a, h_last = nets.pi_apply_with_last_h(carry["pi"], pi_b, oh_pi, g, self.ref)
+            ws_std = self.wspace_std_at(carry["it"].astype(jnp.float32))
+            dw_cur = carry["wspace_dw"]
+            h_dim = dw_cur.shape[1]
+            w_f = jax.lax.stop_gradient(carry["pi"]["dec"][-1]["w"][:h_dim, : self.J].astype(jnp.float32))
+            trig = fresh | ((env["ep_step"] % max(c.wspace_resample, 1)) == 0)
+            n_envs = dw_cur.shape[0]
+            half = n_envs // 2
+            k_ws = jax.random.fold_in(k_act, 913)
+            if half > 0 and n_envs % 2 == 0:
+                u_half = jax.random.uniform(k_ws, (half,) + w_f.shape, minval=-1.0, maxval=1.0, dtype=jnp.float32) * ws_std
+                dw_half = u_half * w_f[None]
+                dw_raw = jnp.concatenate((dw_half, -dw_half), 0)
+                trig_p = trig[:half] | trig[half:]
+                trig = jnp.concatenate((trig_p, trig_p), 0)
+            else:
+                dw_raw = jax.random.uniform(k_ws, (n_envs,) + w_f.shape, minval=-1.0, maxval=1.0, dtype=jnp.float32) * ws_std * w_f[None]
+            w_norm = jnp.sqrt(jnp.sum(w_f * w_f) + 1e-12)
+            dw_norm = jnp.sqrt(jnp.sum(dw_raw * dw_raw, axis=(-2, -1), keepdims=True) + 1e-12)
+            cap = jnp.float32(c.wspace_radial_cap) * w_norm
+            dw_new = (dw_raw * jnp.minimum(1.0, cap / dw_norm)).astype(dw_cur.dtype)
+            dw_cur = jnp.where(trig[:, None, None], dw_new, dw_cur)
+            a = a + jnp.matmul(h_last[:, None, :].astype(jnp.float32), dw_cur.astype(jnp.float32))[:, 0, :]
+        else:
+            a = nets.pi_apply(carry["pi"], pi_b, oh_pi, g, self.ref)
+            dw_cur = None
+        sigma = self.action_noise_at(carry["it"].astype(jnp.float32))
+        a = jnp.clip(a + sigma * jax.random.normal(k_act, a.shape), -20, 20)
         env, out = sim.step_core(consts["model"], motion, env, a)
         buf = rb.add(carry["buf"], out)
         S0, S1 = unflatten_state(out["s"]), unflatten_state(out["s1"])
         wb = carry.get("wm_b")
-        wm_x = (nets.wm_inputs(S0, out["a"], self.layout.normalize(out["xi"])), nets.wm_targets(S0, S1, CONTROL_DT), nets.increments(S0, S1))
+        sd = bool(c.wm_strapdown)
+        wm_x = (nets.wm_inputs(S0, out["a"], self.layout.normalize(out["xi"]), strapdown=sd),
+                nets.wm_targets(S0, S1, CONTROL_DT, strapdown=sd), nets.increments(S0, S1, strapdown=sd))  # fmt: skip
         wm_k = ("in_norm", "out_norm", "inc_norm")
         if pk is not None:
             wm_pk = nets.rn_update_fused(pk["wm_b"], rows(wm_x), count=cnt)
@@ -333,6 +373,8 @@ class XMimic:
             norms = {"pi_b": pi_b, "wm_b": wm_b}
         if ring is not None:
             norms["oh_ring"] = ring
+        if dw_cur is not None:
+            norms["wspace_dw"] = dw_cur
         return {**carry, "env": env, "obs_hist": oh, "buf": buf, **norms, "sim_steps": carry["sim_steps"] + c.num_envs}, stats
 
     def collect(self, consts, carry, key, n):
@@ -360,12 +402,13 @@ class XMimic:
         S = unflatten_state(w["s"][:, 0])
         xi_n = self.layout.normalize(w["xi"])
         preds = []
+        sd = bool(c.wm_strapdown)
         for j in range(c.wm_window):
-            S = nets.wm_step(wm, wm_b, S, w["a"][:, j], xi_n[:, j], CONTROL_DT)
+            S = nets.wm_step(wm, wm_b, S, w["a"][:, j], xi_n[:, j], CONTROL_DT, strapdown=sd)
             preds.append(S)
         S_hat = tuple(jnp.stack([P[i] for P in preds], 1) for i in range(6))
         std = jnp.maximum(nets.rn_std(wm_b["inc_norm"], 1e-4), self.err_floor)
-        e = ((nets.state_error(S_hat, unflatten_state(w["s1"])) / std) ** 2).mean(-1)
+        e = ((nets.state_error(S_hat, unflatten_state(w["s1"]), strapdown=sd) / std) ** 2).mean(-1)
         return (e * w["mask"]).sum() / w["s"].shape[0], e[:, -1]
 
     def wm_update(self, carry, key, lr):
@@ -409,7 +452,7 @@ class XMimic:
             S, oh, a_prev, f = carry
             z, g, k = x
             a = nets.pi_apply(pi, pi_b, oh, g, self.ref, z=z)
-            S1 = nets.wm_step(wm, wm_b, S, a, xi_n, CONTROL_DT)
+            S1 = nets.wm_step(wm, wm_b, S, a, xi_n, CONTROL_DT, strapdown=bool(c.wm_strapdown))
             f1 = f + 1
             o1 = mdp.add_noise(k, mdp.obs(motion, S1, a, xi, f1))
             return (S1, jnp.concatenate((oh[:, 1:], o1[:, None]), 1), a, f1), (S1, a, a_prev)
@@ -423,21 +466,29 @@ class XMimic:
         flat = lambda x: x.reshape((-1,) + x.shape[2:])  # noqa: E731
         Sf = tuple(flat(x) for x in S_all)
         r = mdp.reward(motion, Sf, flat(F1), flat(A), flat(Ap), w_contact=c.contact_reward).reshape(H, -1)
-        d = mdp.soft_termination(motion, Sf, flat(F1), rot=c.term_rot).reshape(H, -1)
+        d = mdp.soft_termination(motion, Sf, flat(F1), rot=c.term_rot, st_term=bool(c.st_term), st_sharp=c.st_term_sharp).reshape(H, -1)
         g_H = motion.goal(f_H, K)
-        v_boot = nets.critic_apply(critic, critic_b, jnp.concatenate((mdp.critic_features(motion, S_H, f_H, xi_n), g_H), -1))
+        v_lim = self._critic_vlim if self._critic_hlg else None
+        v_boot = nets.critic_apply(critic, critic_b, jnp.concatenate((mdp.critic_features(motion, S_H, f_H, xi_n), g_H), -1), hlg_v_lim=v_lim)
         alive = jnp.cumprod(1 - d, 0)
         c_t = jnp.concatenate((jnp.ones_like(alive[:1]), alive[:-1]), 0)
         disc = c.gamma ** jnp.arange(H, dtype=jnp.float32)[:, None]
-        J = (disc * c_t * r).sum(0) + c.gamma**H * alive[-1] * v_boot
+        if not c.pi_term_credit:
+            d_p = jax.lax.stop_gradient(d)
+            alive_p = jnp.cumprod(1 - d_p, 0)
+            c_tp = jnp.concatenate((jnp.ones_like(alive_p[:1]), alive_p[:-1]), 0)
+            J = (disc * c_tp * r).sum(0) + c.gamma**H * alive_p[-1] * v_boot
+        else:
+            J = (disc * c_t * r).sum(0) + c.gamma**H * alive[-1] * v_boot
         aux = {"S0": S0, "S_all": S_all, "F": F, "G": G, "g_H": g_H, "xi_n": xi_n, "r": r, "d": d, "c_t": c_t, "surv": alive[-1]}
         return -J.mean(), aux
 
-    def sample_policy_batch(self, consts, buf, key):
+    def sample_policy_batch(self, consts, buf, key, fw=None):
         """Imagination starts and their noisy observation histories (rebuilt from stored states, as in BlinkMimic)."""
         mdp, motion = self.mdp, consts["motion"]
         k_s, k_n = jax.random.split(key)
-        start, h = self.sample_valid_starts(motion, buf, k_s, self.cfg.pi_batch)
+        start, h = (self.sample_valid_starts(motion, buf, k_s, self.cfg.pi_batch, fw=fw) if fw is not None
+                    else self.sample_valid_starts(motion, buf, k_s, self.cfg.pi_batch))  # fmt: skip
         return start, mdp.add_noise(k_n, mdp.obs(motion, unflatten_state(h["s"]), h["a_prev"], h["xi"], h["f"]))
 
     def _ema_decay(self, avg_n):
@@ -462,9 +513,9 @@ class XMimic:
             grads = jax.tree.map(lambda g: jnp.clip(g, -c.pi_clip_value, c.pi_clip_value), grads)
         finite = jnp.isfinite(gn)  # a non-finite update is skipped (BlinkMimic --no_sync)
         grads = jax.tree.map(lambda g: jnp.where(finite, g, 0.0), grads)
-        pi, opt_pi = optim.step(carry["pi"], grads, carry["opt_pi"], self.pi_mask, pi_lr, betas=(c.pi_beta1, 0.95), ok=finite, unit=c.pi_unit)
+        pi, opt_pi = optim.step(carry["pi"], grads, carry["opt_pi"], self.pi_mask, pi_lr, betas=(c.pi_beta1, 0.95), ok=finite, unit=c.pi_unit, wd=c.pi_wd)
         avg = optim.ema(carry["avg"], (pi, carry["pi_b"]), self._ema_decay(carry["avg_n"]), carry["avg_n"] == 0)
-        # critic: GAE(lambda) targets over the imagined transitions, then epochs x minibatches of MSE regression
+        # critic: GAE(lambda) targets over the imagined transitions, then epochs x minibatches of MSE / HL-Gauss regression
         sg = jax.lax.stop_gradient
         S_c = tuple(jnp.concatenate((sg(aux["S0"][i])[None], sg(aux["S_all"][i])), 0) for i in range(6))
         f_c = jnp.concatenate((aux["F"][:1], aux["F"] + 1), 0)
@@ -472,8 +523,11 @@ class XMimic:
         xi_c = jnp.broadcast_to(aux["xi_n"], (H + 1,) + aux["xi_n"].shape)
         X = jnp.concatenate((mdp.critic_features(motion, S_c, f_c, xi_c), g_c), -1)
         critic_b = {"norm": nets.rn_update(carry["critic_b"]["norm"], X)}
+        if c.critic_sym:
+            critic_b = {"norm": sym.rn(critic_b["norm"], self.sym["critic_in"])}
         rews, dones = sg(aux["r"]), sg(aux["d"])
-        V = nets.critic_apply(carry["critic"], critic_b, X)
+        v_lim_h = self._critic_vlim if self._critic_hlg else None
+        V = nets.critic_apply(carry["critic"], critic_b, X, hlg_v_lim=v_lim_h)
 
         def gae(R, t):
             R = rews[t] + c.gamma * (1 - dones[t]) * ((1 - c.lam) * V[t + 1] + c.lam * R)
@@ -481,7 +535,11 @@ class XMimic:
 
         _, targets = jax.lax.scan(gae, V[-1], jnp.arange(H - 1, -1, -1))
         targets = targets[::-1]
+        if c.critic_vmax and c.critic_vclip_sym:
+            vl = MAX_STEP_REWARD / (1.0 - c.gamma)
+            targets = jnp.clip(targets, -vl, vl)
         Xf, Yf = X[:-1].reshape(-1, X.shape[-1]), targets.reshape(-1)
+        Pf = nets.hl_gauss_targets(Yf, -self._critic_vlim, self._critic_vlim, c.critic_hlg_atoms, c.critic_hlg_sigma) if self._critic_hlg else None
         n = Xf.shape[0]
         mb = n // c.critic_minibatches
         perms = jnp.concatenate([jax.random.permutation(k, n)[: mb * c.critic_minibatches].reshape(c.critic_minibatches, mb)
@@ -489,9 +547,17 @@ class XMimic:
 
         def critic_step(vc, idx):
             params, opt = vc
-            l, g = jax.value_and_grad(lambda p: ((nets.critic_apply(p, critic_b, Xf[idx]) - Yf[idx]) ** 2).mean())(params)
+            if self._critic_hlg:
+                def vloss(p):
+                    logits = nets.mlp_apply(p["net"], nets.rn_apply(critic_b["norm"], Xf[idx]), nets.CRITIC_ACT).astype(jnp.float32)
+                    return -(Pf[idx] * jax.nn.log_softmax(logits, axis=-1)).sum(-1).mean()
+            else:
+                vloss = lambda p: ((nets.critic_apply(p, critic_b, Xf[idx]) - Yf[idx]) ** 2).mean()  # noqa: E731
+            l, g = jax.value_and_grad(vloss)(params)
+            if c.critic_sym:
+                g = self._symg("critic", g)
             g, _ = optim.clip_by_global_norm(g, 1.0)
-            params, opt = optim.step(params, g, opt, self.critic_mask, lr)
+            params, opt = optim.step(params, g, opt, self.critic_mask, lr, normuon=bool(c.critic_normuon))
             return (params, opt), l
 
         (critic, opt_v), v_losses = jax.lax.scan(critic_step, (carry["critic"], carry["opt_v"]), perms)
@@ -519,10 +585,27 @@ class XMimic:
         cos = c.lr * (0.03 + 0.97 * 0.5 * (1 + jnp.cos(jnp.pi * it / c.lr_decay_iters)))
         return jnp.where(it >= c.lr_decay_iters, c.lr * 0.03, cos)
 
-    def pi_mult(self, it, decay_at):
-        """The policy LR multiplier: pi_lr_mult until the decay trigger, then a linear ramp down to 1."""
+    def action_noise_at(self, it):
         c = self.cfg
-        ramp = c.pi_lr_mult + (1.0 - c.pi_lr_mult) * jnp.clip((it - decay_at) / max(c.lr_decay_len, 1), 0.0, 1.0)
+        if c.action_noise_end < 0.0:
+            return c.action_noise
+        x = jnp.clip((it - float(c.action_noise_decay_at)) / float(max(c.action_noise_decay_len, 1)), 0.0, 1.0)
+        return c.action_noise + (c.action_noise_end - c.action_noise) * x
+
+    def wspace_std_at(self, it):
+        c = self.cfg
+        if c.wspace_end < 0.0:
+            return jnp.float32(c.wspace_std)
+        x = jnp.clip((it - float(c.action_noise_decay_at)) / float(max(c.action_noise_decay_len, 1)), 0.0, 1.0)
+        return jnp.float32(c.wspace_std) + jnp.float32(c.wspace_end - c.wspace_std) * x
+
+    def pi_mult(self, it, decay_at):
+        """The policy LR multiplier: pi_lr_mult until the decay trigger, then a linear or cosine ramp down to pi_lr_end."""
+        c = self.cfg
+        x = jnp.clip((it - decay_at) / max(c.lr_decay_len, 1), 0.0, 1.0)
+        if c.pi_lr_cos:
+            x = 0.5 * (1.0 - jnp.cos(jnp.pi * x))
+        ramp = c.pi_lr_mult + (c.pi_lr_end - c.pi_lr_mult) * x
         return jnp.where(decay_at >= 0, ramp, c.pi_lr_mult)
 
     def decay_tick(self, carry, it, cstats):
@@ -534,10 +617,15 @@ class XMimic:
         it1 = it + 1
         interval = c.lr_decay_interval if c.lr_decay_interval > 0 else c.log_every
         end = it1 % interval == 0
-        hit = (nd > 0) & (rs / jnp.maximum(nd, 1.0) >= c.lr_decay_ret)
-        if c.lr_decay_by > 0:
-            hit = hit | (it1 >= c.lr_decay_by)
-        trig = end & (carry["decay_at"] < 0) & hit & (c.lr_decay_ret > 0)
+        if c.lr_decay_fix:
+            ret_hit = (c.lr_decay_ret > 0) & (nd > 0) & (rs / jnp.maximum(nd, 1.0) >= c.lr_decay_ret)
+            by_hit = (c.lr_decay_by > 0) & (it1 >= c.lr_decay_by)
+            trig = end & (carry["decay_at"] < 0) & (ret_hit | by_hit)
+        else:
+            hit = (nd > 0) & (rs / jnp.maximum(nd, 1.0) >= c.lr_decay_ret)
+            if c.lr_decay_by > 0:
+                hit = hit | (it1 >= c.lr_decay_by)
+            trig = end & (carry["decay_at"] < 0) & hit & (c.lr_decay_ret > 0)
         zero = jnp.zeros((), jnp.float32)
         return {**carry, "decay_at": jnp.where(trig, it1, carry["decay_at"]), "dec_nd": jnp.where(end, zero, nd),
                 "dec_rs": jnp.where(end, zero, rs)}  # fmt: skip

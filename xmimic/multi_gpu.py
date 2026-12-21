@@ -1241,7 +1241,10 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
         idx = (ptr0 + jnp.arange(n_max)) % tmp["buf"]["s"].shape[0]
         msg_w = {"rows": {k: tmp["buf"][k][idx] for k in rb.FIELDS}, "n": jnp.asarray(n, jnp.int32),
                  "wm_b": jax.tree.map(lambda x: x + 0, tmp["wm_b"])}  # fmt: skip
-        msg_l = {"batch": xm.sample_policy_batch(consts, tmp["buf"], k_b), "pi_b": jax.tree.map(lambda x: x + 0, tmp["pi_b"]),
+        if cfg.hard_follow > 0 and cfg.hard_slots > 0:
+            msg_w["bin_fail"] = tmp["env"]["bin_fail"] + 0
+        fw_pi = xm._follow_w(tmp["env"]) if (cfg.hard_follow_pi > 0 and cfg.hard_slots > 0) else None
+        msg_l = {"batch": xm.sample_policy_batch(consts, tmp["buf"], k_b, fw=fw_pi), "pi_b": jax.tree.map(lambda x: x + 0, tmp["pi_b"]),
                  "decay_at": tmp["decay_at"] + 0}  # fmt: skip
         out = {k: tmp[k] for k in cA}
         out["it"] = it + 1
@@ -1257,7 +1260,10 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
         idx = (buf["ptr"] + jnp.arange(n_max)) % buf["s"].shape[0]
         buf = {**buf, **{k: buf[k].at[idx].set(msg_w["rows"][k]) for k in rb.FIELDS}, "ptr": (buf["ptr"] + msg_w["n"]) % buf["s"].shape[0],
                "size": jnp.minimum(buf["size"] + msg_w["n"], buf["s"].shape[0])}  # fmt: skip
-        tmp, wstats = xm.wm_updates({"buf": buf, "wm": cW["wm"], "wm_b": msg_w["wm_b"], "opt_wm": cW["opt_wm"]}, k_w, xm.wm_lr(lr, it))
+        wm_in_cr = {"buf": buf, "wm": cW["wm"], "wm_b": msg_w["wm_b"], "opt_wm": cW["opt_wm"]}
+        if "bin_fail" in msg_w:
+            wm_in_cr["env"] = {"bin_fail": msg_w["bin_fail"]}
+        tmp, wstats = xm.wm_updates(wm_in_cr, k_w, xm.wm_lr(lr, it))
         out = {"buf": tmp["buf"], "wm": tmp["wm"], "opt_wm": tmp["opt_wm"], "key": key, "it": it + 1}
         return out, {"wm": pack(tmp["wm"]), "wm_b": jax.tree.map(lambda x: x + 0, msg_w["wm_b"])}, {"wm": wstats["wm"][-1], "wm8": wstats["wm8"][-1]}
 
@@ -1397,7 +1403,7 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
 
     t_c = time.time()
     put = partial(jax.device_put, may_alias=False) if _m else jax.device_put  # roles that share a GPU must never share a buffer
-    cA = {k: carry[k] for k in ACTOR_KEYS_AWL}
+    cA = {k: carry[k] for k in ACTOR_KEYS_AWL + (("wspace_dw",) if "wspace_dw" in carry else ())}
     cA["key"], cA["it"] = carry["key"], carry["it"]
     cL = put({**{k: carry[k] for k in LEARNER_KEYS if not (co and k in CRITIC_KEYS)}, "key": jax.random.fold_in(carry["key"], 7),
               "it": carry["it"]}, devL)  # fmt: skip
@@ -1814,7 +1820,8 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
 
     flat_j = jax.jit(flat32)
     rows_j = jax.jit(lambda buf, wm_b: PK({"rows": {k: buf[k][(buf["ptr"] + jnp.arange(n_max)) % buf["s"].shape[0]] for k in rb.FIELDS},
-                                           "n": jnp.zeros((), jnp.int32), "wm_b": jax.tree.map(lambda x: x + 0, wm_b)}))  # fmt: skip
+                                           "n": jnp.zeros((), jnp.int32), "wm_b": jax.tree.map(lambda x: x + 0, wm_b),
+                                           **({"bin_fail": jnp.zeros(xm.motion.num_bins, jnp.float32)} if (cfg.hard_follow > 0 and cfg.hard_slots > 0) else {})}))  # fmt: skip
     avg_template = carry["avg"]
     del carry
     _setup_line(cfg, devs, time.time() - t_c, t_proc, t_c, prober, xm)
