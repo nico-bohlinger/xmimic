@@ -14,17 +14,25 @@ import sys
 
 
 def _gpu_info():
-    """Return first visible GPU's ((major, minor), vram_mb) via nvidia-smi (index or UUID safe), or ((0, 0), 0)."""
+    """Return first visible GPU's ((major, minor), vram_mb, name) via nvidia-smi (index or UUID safe), or ((0, 0), 0, '')."""
     try:
         vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0].strip()
-        cmd = ["nvidia-smi", "--query-gpu=compute_cap,memory.total", "--format=csv,noheader,nounits"]
+        cmd = ["nvidia-smi", "--query-gpu=compute_cap,memory.total,name", "--format=csv,noheader,nounits"]
         if vis:
             cmd[1:1] = ["-i", vis]
-        cc_s, mem_s = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=2, text=True).splitlines()[0].split(",")
-        maj, mn = cc_s.strip().split(".")
-        return (int(maj), int(mn)), int(float(mem_s.strip()))
+        parts = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=2, text=True).splitlines()[0].split(",", 2)
+        maj, mn = parts[0].strip().split(".")
+        nm = parts[2].strip() if len(parts) > 2 else ""
+        return (int(maj), int(mn)), int(float(parts[1].strip())), nm
     except Exception:
-        return (0, 0), 0
+        return (0, 0), 0, ""
+
+
+def _gpu_arch_tag(cc, name: str = "") -> str:
+    import re
+
+    raw = f"sm{cc[0]}{cc[1]}_{name}" if cc != (0, 0) else (name or "unknown")
+    return re.sub(r"[^a-z0-9]+", "_", raw.lower()).strip("_") or "unknown"
 
 
 # XLA's device description as a launch setting (native/xmdev.cpp). XMIMIC_XLA_DESC=<name> or a list
@@ -131,18 +139,57 @@ def runtime_defaults():
     preallocated, and a persistent compilation cache (with XLA's autotuning cache) so that later runs load their programs
     instead of compiling them. Python tracebacks are left out of the compiled programs' metadata, which halves cache loads."""
     # Hopper (sm_90) wants L40S-bw spoof + cuBLAS; Blackwell (sm_120), Ada (sm_89) & Ampere sm_86 want native desc + Triton GEMM.
-    cc, vram_mb = _gpu_info()
+    cc, vram_mb, gpu_name = _gpu_info()
+    arch_tag = _gpu_arch_tag(cc, gpu_name)
     if os.environ.get("XMIMIC_XLA_DESC") == "auto":
         os.environ["XMIMIC_XLA_DESC"] = "bw" if cc == (9, 0) else "none"
     xla_description()
+    desc_name = os.environ.get("XMIMIC_XLA_DESC", "")
+    desc_tag = ""
+    if desc_name not in ("", "none", "0"):
+        attrs = XLA_DESCS.get(desc_name) or {int(k): int(v) for k, v in (kv.split("=") for kv in desc_name.split(","))}
+        desc_tag = "desc" + "_".join(f"{k}-{v}" for k, v in sorted(attrs.items()))
     flags = os.environ.get("XLA_FLAGS", "")
     if "xla_gpu_enable_triton_gemm" not in flags and cc not in ((8, 6), (8, 9)) and cc[0] < 12:
-        os.environ["XLA_FLAGS"] = (flags + " --xla_gpu_enable_triton_gemm=false").strip()
+        flags = (flags + " --xla_gpu_enable_triton_gemm=false").strip()
+    # XOmnia verified 3.00x pol compile recipe: default llvm_par=0 (never set xla_gpu_force_compilation_parallelism=1).
+    llvm_par = os.environ.get("XMIMIC_LLVM_PAR", "0").strip()
+    if llvm_par == "0" and "xla_gpu_enable_llvm_module_compilation_parallelism" not in flags:
+        flags = (flags + " --xla_gpu_enable_llvm_module_compilation_parallelism=false").strip()
+    base_cache = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"), "xmimic")
+    # Safe per-GPU-arch persistent autotune cache; NEVER enable xla_gpu_kernel_cache_file (cross-arch/NVLink poisoning).
+    if os.environ.get("JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES", "").strip().lower() in ("", "all"):
+        os.environ["JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES"] = "xla_gpu_per_fusion_autotune_cache_dir"
+    if os.environ.get("XMIMIC_PERSIST_AUTOTUNE", "1") != "0" and "xla_gpu_per_fusion_autotune_cache_dir" not in flags:
+        at_dir = os.environ.get("XLA_AUTOTUNE_CACHE_DIR") or os.path.join(base_cache, f"autotune_{arch_tag}")
+        if desc_tag and not at_dir.rstrip("/").endswith(desc_tag):
+            at_dir = at_dir.rstrip("/") + "_" + desc_tag
+        os.environ["XLA_AUTOTUNE_CACHE_DIR"] = at_dir
+        try:
+            os.makedirs(at_dir, exist_ok=True)
+        except OSError:
+            pass
+        flags = (flags + f" --xla_gpu_per_fusion_autotune_cache_dir={at_dir}").strip()
+    os.environ["XLA_FLAGS"] = flags
     if 0 < vram_mb <= 14000:
         os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
     else:
         os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.9")
-    os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", os.path.join(os.path.expanduser("~"), ".cache", "xmimic", "jax"))
+    os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS", "1")
+    os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES", "0")
+    if "JAX_COMPILATION_CACHE_DIR" not in os.environ:
+        jdir = os.path.join(base_cache, f"jax_{arch_tag}")
+        if desc_tag:
+            jdir = jdir + "_" + desc_tag
+        os.environ["JAX_COMPILATION_CACHE_DIR"] = jdir
+    aot_mode = os.environ.get("XMIMIC_AOT_CACHE", "0").strip().lower()
+    if aot_mode not in ("", "0", "off", "false"):
+        # Keep JAX's persistent cache enabled for setup JITs (saves ~5-6s warm startup); AOTCache skips main lowering/compile.
+        os.environ.setdefault("JAX_ENABLE_COMPILATION_CACHE", "true")
+        aot_dir = os.environ.get("XMIMIC_AOT_CACHE_DIR") or os.path.join(base_cache, f"aot_v1_{arch_tag}")
+        if desc_tag and not aot_dir.rstrip("/").endswith(desc_tag):
+            aot_dir = aot_dir.rstrip("/") + "_" + desc_tag
+        os.environ["XMIMIC_AOT_CACHE_DIR"] = aot_dir
     os.environ.setdefault("JAX_INCLUDE_FULL_TRACEBACKS_IN_LOCATIONS", "false")
     return cc, vram_mb
 

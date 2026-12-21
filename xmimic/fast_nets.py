@@ -259,6 +259,61 @@ def _elu_bf16_bwd(a, da):
 elu_bf16.defvjp(_elu_bf16_fwd, _elu_bf16_bwd)
 
 
+@jax.custom_vjp
+def bias_elu_tap_bf16(u, b, tap):
+    """bf16(elu(f32(u) + b)) with tap cotangent == du (eliminates u + tap add kernel and saves only a, zero exp in bwd)."""
+    return ffk.bias_elu_fwd(u, b)
+
+
+def _bet_fwd(u, b, tap):
+    a = ffk.bias_elu_fwd(u, b)
+    return a, a
+
+
+def _bet_bwd(a, da):
+    du = ffk.bias_elu_bwd(da.astype(BF16), a)
+    return du, jnp.zeros(a.shape[-1:], F32), du
+
+
+bias_elu_tap_bf16.defvjp(_bet_fwd, _bet_bwd)
+
+
+@jax.custom_vjp
+def dec_to_wm(a_raw, gr, ft, a_m, a_inv, xi_norm):
+    """Fused (a = a_raw + gr, xw_bf16 = bf16(concat(ft, (a - a_m) * a_inv, xi_norm))) for imagined step glue."""
+    return ffk.dec_to_wm_fwd(a_raw, sg(gr), ft, sg(a_m), sg(a_inv), sg(xi_norm))
+
+
+def _d2w_fwd(a_raw, gr, ft, a_m, a_inv, xi_norm):
+    return ffk.dec_to_wm_fwd(a_raw, gr, ft, a_m, a_inv, xi_norm), (gr, a_m, a_inv, xi_norm, ft.shape[1])
+
+
+def _d2w_bwd(res, g):
+    gr, a_m, a_inv, xi_norm, nf = res
+    da_raw, dft = ffk.dec_to_wm_bwd(g[0], g[1].astype(BF16), a_inv, nf)
+    return da_raw, jnp.zeros_like(gr), dft, jnp.zeros_like(a_m), jnp.zeros_like(a_inv), jnp.zeros_like(xi_norm)
+
+
+dec_to_wm.defvjp(_d2w_fwd, _d2w_bwd)
+
+
+@jax.custom_vjp
+def hn_shift(hn, o1n):
+    """Fused bf16 history shift concat(hn[:, D:], bf16(o1n)) -> bf16."""
+    return ffk.hn_shift_fwd(hn, o1n)
+
+
+def _hns_fwd(hn, o1n):
+    return ffk.hn_shift_fwd(hn, o1n), o1n.shape[1]
+
+
+def _hns_bwd(d, g):
+    return ffk.hn_shift_bwd(g.astype(BF16), d)
+
+
+hn_shift.defvjp(_hns_fwd, _hns_bwd)
+
+
 def mlp_apply(layers, x, act, *, defer=False, taps=None, out_dtype=F32, frozen=False):
     """nets.mlp_apply with bf16 GEMM outputs and the LayerNorm above. Returns (output, [bf16 input of every layer]) for
     deferred weight gradients."""
@@ -283,6 +338,15 @@ def mlp_apply(layers, x, act, *, defer=False, taps=None, out_dtype=F32, frozen=F
                 and ffk.can_rms(layer["w"].shape[-1])):  # frozen: the caller forms no gradient for this net's weights
             xb = h.astype(BF16)
             h = rms_silu_bf16(jnp.dot(xb, sg(layer["w"]).astype(BF16), preferred_element_type=BF16), sg(layer["b"]), sg(layer["rms_g"]))
+            ins.append(xb)
+            continue
+        if (defer and taps is not None and act is jax.nn.elu and "ln_g" not in layer and "rms_g" not in layer and "dyt_a" not in layer
+                and i < len(layers) - 1 and h.ndim == 2 and BF16 == jnp.bfloat16
+                and ("ffielu" in OPTS or os.environ.get("XMIMIC_FFI_ELU", "0") == "1")
+                and ffk.can_bias_elu(layer["w"].shape[-1])):
+            xb = h.astype(BF16)
+            u = jnp.dot(xb, sg(layer["w"]).astype(BF16), preferred_element_type=BF16)
+            h = bias_elu_tap_bf16(u, sg(layer["b"]), taps[i])
             ins.append(xb)
             continue
         h, xb = dense(h, layer, defer=defer, tap=None if taps is None else taps[i])

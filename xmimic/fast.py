@@ -74,10 +74,59 @@ def _median(n):
     return jnp.where(jnp.isnan(n).any(), jnp.nan, (pick((B - 1) // 2) + pick(B // 2)) * 0.5)
 
 
+def _gclip_scale(n, k, mode: str):
+    B = n.shape[0]
+    if mode == "median":
+        med = _median(n)
+    elif mode == "sort":
+        med = jnp.median(n)
+    elif mode == "rms":
+        med = jnp.where(jnp.isnan(n).any(), jnp.nan, jnp.sqrt(jnp.mean(jnp.square(n)) + 1e-30))
+    elif mode == "bmed":
+        if B % 32 == 0:
+            med = jnp.where(jnp.isnan(n).any(), jnp.nan, _median(n.reshape(32, B // 32).mean(1)))
+        else:
+            med = jnp.median(n)
+    elif mode == "winsor":
+        g_mean = jnp.exp(jnp.mean(jnp.log(jnp.maximum(n, 1e-12))))
+        med = jnp.where(jnp.isnan(n).any(), jnp.nan, jnp.mean(jnp.minimum(n, 3.0 * g_mean)))
+    else:
+        raise ValueError(f"unknown gclip_mode: {mode!r}")
+    return jnp.minimum(1.0, k * med / (n + 1e-30))
+
+
 def _gclip_bwd(k, g):
     n = jnp.sqrt(sum(jnp.square(x.astype(jnp.float32)).reshape(x.shape[0], -1).sum(-1) for x in jax.tree.leaves(g)))
-    s = jnp.minimum(1.0, k * _median(n) / (n + 1e-30))
+    s = _gclip_scale(n, k, "median")
     return jax.tree.map(lambda x: x * s.reshape((-1,) + (1,) * (x.ndim - 1)).astype(x.dtype), g), jnp.zeros_like(k)
+
+
+def _make_gclip(mode: str):
+    if mode == "median":
+        return _gclip
+
+    @jax.custom_vjp
+    def gclip_m(carry, k):
+        return carry
+
+    def _bwd(k, g):
+        leaves, tdef = jax.tree.flatten(g)
+        if mode == "ffi":
+            from . import ffi_kernels as ffk
+
+            if (ffk.available() and len(leaves) == 4 and all(x.ndim == 2 and x.dtype in (jnp.float32, BF16) for x in leaves)
+                    and len({x.shape[0] for x in leaves}) == 1):
+                outs = ffk.gclip_bwd4(leaves[0], leaves[1], leaves[2], leaves[3], k)
+                return jax.tree.unflatten(tdef, outs), jnp.zeros_like(k)
+            n = jnp.sqrt(sum(jnp.square(x.astype(jnp.float32)).reshape(x.shape[0], -1).sum(-1) for x in leaves))
+            s = ffk.gclip_med_scale(n, k) if ffk.available() else _gclip_scale(n, k, "median")
+            return jax.tree.map(lambda x: x * s.reshape((-1,) + (1,) * (x.ndim - 1)).astype(x.dtype), g), jnp.zeros_like(k)
+        n = jnp.sqrt(sum(jnp.square(x.astype(jnp.float32)).reshape(x.shape[0], -1).sum(-1) for x in leaves))
+        s = _gclip_scale(n, k, mode)
+        return jax.tree.map(lambda x: x * s.reshape((-1,) + (1,) * (x.ndim - 1)).astype(x.dtype), g), jnp.zeros_like(k)
+
+    gclip_m.defvjp(lambda carry, k: (carry, k), _bwd)
+    return gclip_m
 
 
 _gclip.defvjp(lambda carry, k: (carry, k), _gclip_bwd)
@@ -366,7 +415,9 @@ class FastXMimic(XMimic):
             Rt = tr3(R)
             return jnp.concatenate((q - mdp.default_q - dq0, qd, mv3(Rt, w), -R[..., 2, :], a_prev, mdp.rel_ori(R, rr)), -1)
 
-        clip = (lambda carry: _gclip(carry, jnp.float32(c.pi_gclip))) if c.pi_gclip > 0 else (lambda carry: carry)  # TRACK OPT: pi_gclip
+        _gc_mode = c.gclip_mode or os.environ.get("XMIMIC_GCLIP_MODE", "median")
+        _gc_fn = _make_gclip(_gc_mode)
+        clip = (lambda carry: _gc_fn(carry, jnp.float32(c.pi_gclip))) if c.pi_gclip > 0 else (lambda carry: carry)  # TRACK OPT: pi_gclip
         use_prev2 = (c.delay_max_substeps > 0) or (c.w_action_jerk != 0.0)
         dsub = start["delay_sub"] if (c.delay_max_substeps > 0 and "delay_sub" in start) else None
         a_prev2_0 = start["a_prev2"] if (use_prev2 and "a_prev2" in start) else a_prev0
@@ -406,18 +457,29 @@ class FastXMimic(XMimic):
             a_m, a_inv = tail_m[:J], 1.0 / tail_s[:J]
             xi_norm = (xi_n - tail_m[J:]) / tail_s[J:]
 
+            use_hnbf16 = fn.opt("hnbf16") and BF16 == jnp.bfloat16
+            use_ffiglue = fn.opt("ffiglue") and BF16 == jnp.bfloat16 and fn.ffk.available()
+
             def step_k(carry, x):
                 X, ft, hn, a_prev = carry
                 z, gr, rr, nz, tp = x
-                a, ins = self._mlp(dec_bf, jnp.concatenate((z, hn), -1), nets.PI_ACT, taps=tp, defer=defer)
-                a = a + gr
-                xw = jnp.concatenate((ft, (a - a_m) * a_inv, xi_norm), -1)  # rn_apply(in_norm, wm_inputs(S, a, xi_n))
+                zhn = jnp.concatenate((z.astype(BF16), hn), -1) if use_hnbf16 else jnp.concatenate((z, hn), -1)
+                a_raw, ins = self._mlp(dec_bf, zhn, nets.PI_ACT, taps=tp, defer=defer)
+                if use_ffiglue:
+                    a, xw = fn.dec_to_wm(a_raw, gr, ft, a_m, a_inv, xi_norm)
+                else:
+                    a = a_raw + gr
+                    xw = jnp.concatenate((ft, (a - a_m) * a_inv, xi_norm), -1)  # rn_apply(in_norm, wm_inputs(S, a, xi_n))
                 y, _ = self._mlp(wm_bf, xw, nets.WM_ACT, frozen=True)  # the policy gradient needs no world-model weight gradient
                 X1, o1n, ft1 = fn.step_glue(X, y, a, rr, nz, dq0, Cst)
-                return clip((X1, ft1, jnp.concatenate((hn[:, D:], o1n), -1), a)), (X1, a, a_prev, ins if defer else None)
+                if use_hnbf16:
+                    hn1 = fn.hn_shift(hn, o1n) if (use_ffiglue and hn.shape[1] > D) else jnp.concatenate((hn[:, D:], o1n.astype(BF16)), -1)
+                else:
+                    hn1 = jnp.concatenate((hn[:, D:], o1n), -1)
+                return clip((X1, ft1, hn1, a)), (X1, a, a_prev, ins if defer else None)
 
             xs = (Z, GR, RR9, NZ, tuple(taps) if defer else None)
-            carry0 = (fn.pack_state(S0), ft0, hn0, a_prev0)
+            carry0 = (fn.pack_state(S0), ft0, hn0.astype(BF16) if use_hnbf16 else hn0, a_prev0)
             CB = fn.cbsplit()
             if CB and H % CB == 0:  # groups of CB steps with a graph barrier on the state after each group (fn.cbsplit)
                 def group(carry, xg):

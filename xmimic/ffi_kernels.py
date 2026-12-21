@@ -66,24 +66,46 @@ def _load():
             raise RuntimeError("backend " + jax.default_backend())
         lib = ctypes.CDLL(path)
         if os.environ.get("XMIMIC_FFI_NOCB", "0") == "1":
-            jax.ffi.register_ffi_target("xm_ln_silu_bwd", jax.ffi.pycapsule(lib.XmLnSiluBwd), platform="CUDA")
-            jax.ffi.register_ffi_target("xm_step_fwd", jax.ffi.pycapsule(lib.XmStepFwd), platform="CUDA")
-            jax.ffi.register_ffi_target("xm_step_bwd", jax.ffi.pycapsule(lib.XmStepBwd), platform="CUDA")
-            jax.ffi.register_ffi_target("xm_step_wm_fwd", jax.ffi.pycapsule(lib.XmStepWmFwd), platform="CUDA")
-            jax.ffi.register_ffi_target("xm_step_wm_bwd", jax.ffi.pycapsule(lib.XmStepWmBwd), platform="CUDA")
-            jax.ffi.register_ffi_target("xm_rms_silu_fwd", jax.ffi.pycapsule(lib.XmRmsSiluFwd), platform="CUDA")
-            jax.ffi.register_ffi_target("xm_rms_silu_bwd", jax.ffi.pycapsule(lib.XmRmsSiluBwd), platform="CUDA")
-            jax.ffi.register_ffi_target("xm_rms_silu_bwdg", jax.ffi.pycapsule(lib.XmRmsSiluBwdG), platform="CUDA")
+            for _nm, _sym in (
+                ("xm_ln_silu_bwd", lib.XmLnSiluBwd),
+                ("xm_step_fwd", lib.XmStepFwd),
+                ("xm_step_bwd", lib.XmStepBwd),
+                ("xm_step_wm_fwd", lib.XmStepWmFwd),
+                ("xm_step_wm_bwd", lib.XmStepWmBwd),
+                ("xm_rms_silu_fwd", lib.XmRmsSiluFwd),
+                ("xm_rms_silu_bwd", lib.XmRmsSiluBwd),
+                ("xm_rms_silu_bwdg", lib.XmRmsSiluBwdG),
+                ("xm_bias_elu_fwd", lib.XmBiasEluFwd),
+                ("xm_bias_elu_bwd", lib.XmBiasEluBwd),
+                ("xm_gclip_bwd4", lib.XmGclipBwd4),
+                ("xm_gclip_med_scale", lib.XmGclipMedScale),
+                ("xm_dec_to_wm_fwd", lib.XmDecToWmFwd),
+                ("xm_dec_to_wm_bwd", lib.XmDecToWmBwd),
+                ("xm_hn_shift_fwd", lib.XmHnShiftFwd),
+                ("xm_hn_shift_bwd", lib.XmHnShiftBwd),
+            ):
+                jax.ffi.register_ffi_target(_nm, jax.ffi.pycapsule(_sym), platform="CUDA")
             MODE = "plain"
         else:
-            _register_cmd_buffer("xm_ln_silu_bwd", ctypes.cast(lib.XmLnSiluBwd, ctypes.c_void_p).value)
-            _register_cmd_buffer("xm_step_fwd", ctypes.cast(lib.XmStepFwd, ctypes.c_void_p).value)
-            _register_cmd_buffer("xm_step_bwd", ctypes.cast(lib.XmStepBwd, ctypes.c_void_p).value)
-            _register_cmd_buffer("xm_step_wm_fwd", ctypes.cast(lib.XmStepWmFwd, ctypes.c_void_p).value)
-            _register_cmd_buffer("xm_step_wm_bwd", ctypes.cast(lib.XmStepWmBwd, ctypes.c_void_p).value)
-            _register_cmd_buffer("xm_rms_silu_fwd", ctypes.cast(lib.XmRmsSiluFwd, ctypes.c_void_p).value)
-            _register_cmd_buffer("xm_rms_silu_bwd", ctypes.cast(lib.XmRmsSiluBwd, ctypes.c_void_p).value)
-            _register_cmd_buffer("xm_rms_silu_bwdg", ctypes.cast(lib.XmRmsSiluBwdG, ctypes.c_void_p).value)
+            for _nm, _sym in (
+                ("xm_ln_silu_bwd", lib.XmLnSiluBwd),
+                ("xm_step_fwd", lib.XmStepFwd),
+                ("xm_step_bwd", lib.XmStepBwd),
+                ("xm_step_wm_fwd", lib.XmStepWmFwd),
+                ("xm_step_wm_bwd", lib.XmStepWmBwd),
+                ("xm_rms_silu_fwd", lib.XmRmsSiluFwd),
+                ("xm_rms_silu_bwd", lib.XmRmsSiluBwd),
+                ("xm_rms_silu_bwdg", lib.XmRmsSiluBwdG),
+                ("xm_bias_elu_fwd", lib.XmBiasEluFwd),
+                ("xm_bias_elu_bwd", lib.XmBiasEluBwd),
+                ("xm_gclip_bwd4", lib.XmGclipBwd4),
+                ("xm_gclip_med_scale", lib.XmGclipMedScale),
+                ("xm_dec_to_wm_fwd", lib.XmDecToWmFwd),
+                ("xm_dec_to_wm_bwd", lib.XmDecToWmBwd),
+                ("xm_hn_shift_fwd", lib.XmHnShiftFwd),
+                ("xm_hn_shift_bwd", lib.XmHnShiftBwd),
+            ):
+                _register_cmd_buffer(_nm, ctypes.cast(_sym, ctypes.c_void_p).value)
             MODE = "cmd_buffer"
         # generation 12: the same copy handler under a second name WITHOUT the command-buffer trait. XLA cannot record it
         # into a CUDA graph, so it ends the graph before it and a new one starts after it (fast_nets.cb_barrier).
@@ -219,3 +241,56 @@ def step_wm_bwd(X, y, C, gX1, gFT):
     B, f32 = X.shape[0], jnp.float32
     out = (jax.ShapeDtypeStruct((B, STEP_X), f32), jax.ShapeDtypeStruct((B, STEP_Y), f32))
     return jax.ffi.ffi_call("xm_step_wm_bwd", out)(X, y, C, gX1, gFT)
+
+
+def can_bias_elu(n: int) -> bool:
+    return n >= 8 and (n % 8 == 0) and available()
+
+
+def bias_elu_fwd(u, b):
+    """bf16(elu(f32(u) + b)) via uint4-vectorized native/xmk.cpp xm_bias_elu_fwd_v8."""
+    return jax.ffi.ffi_call("xm_bias_elu_fwd", jax.ShapeDtypeStruct(u.shape, jnp.bfloat16))(u, b)
+
+
+def bias_elu_bwd(da, a):
+    """bf16(f32(da) * (min(f32(a), 0) + 1)) via uint4-vectorized native/xmk.cpp xm_bias_elu_bwd_v8."""
+    return jax.ffi.ffi_call("xm_bias_elu_bwd", jax.ShapeDtypeStruct(a.shape, jnp.bfloat16))(da, a)
+
+
+def gclip_bwd4(g0, g1, g2, g3, k):
+    """Fused O(B) exact-median row-norm clip for 4 2D fp32/bf16 carry leaves (zero (B,B) allocation)."""
+    B = g0.shape[0]
+    bf_mask = sum((1 << i) for i, x in enumerate((g0, g1, g2, g3)) if x.dtype == jnp.bfloat16)
+    out = tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (g0, g1, g2, g3)) + (
+        jax.ShapeDtypeStruct((B,), jnp.float32),
+        jax.ShapeDtypeStruct((B,), jnp.float32),
+    )
+    res = jax.ffi.ffi_call("xm_gclip_bwd4", out)(g0, g1, g2, g3, jnp.asarray(k, jnp.float32), bf_mask=np.int32(bf_mask))
+    return res[:4]
+
+
+def gclip_med_scale(n, k):
+    """Exact O(B) median clip scale s = min(1, k * median(n) / (n + 1e-30)) via 4-pass radix select."""
+    return jax.ffi.ffi_call("xm_gclip_med_scale", jax.ShapeDtypeStruct(n.shape, jnp.float32))(n, jnp.asarray(k, jnp.float32))
+
+
+def dec_to_wm_fwd(a_raw, gr, ft, a_m, a_inv, xi_norm):
+    B, J, NF, NX = a_raw.shape[0], a_raw.shape[1], ft.shape[1], xi_norm.shape[1]
+    out = (jax.ShapeDtypeStruct((B, J), jnp.float32), jax.ShapeDtypeStruct((B, NF + J + NX), jnp.bfloat16))
+    return jax.ffi.ffi_call("xm_dec_to_wm_fwd", out)(a_raw, gr, ft, a_m, a_inv, xi_norm)
+
+
+def dec_to_wm_bwd(da, dxw, a_inv, nf):
+    B, J = da.shape[0], da.shape[1]
+    out = (jax.ShapeDtypeStruct((B, J), jnp.float32), jax.ShapeDtypeStruct((B, nf), jnp.float32))
+    return jax.ffi.ffi_call("xm_dec_to_wm_bwd", out)(da, dxw, a_inv)
+
+
+def hn_shift_fwd(hn, o1n):
+    return jax.ffi.ffi_call("xm_hn_shift_fwd", jax.ShapeDtypeStruct(hn.shape, jnp.bfloat16))(hn, o1n)
+
+
+def hn_shift_bwd(dhn1, d):
+    B = dhn1.shape[0]
+    out = (jax.ShapeDtypeStruct(dhn1.shape, jnp.bfloat16), jax.ShapeDtypeStruct((B, d), jnp.float32))
+    return jax.ffi.ffi_call("xm_hn_shift_bwd", out)(dhn1)

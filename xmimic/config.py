@@ -160,6 +160,7 @@ class Config:
     wm_act: str = "silu"
     critic_act: str = "elu"
     pi_gclip: float = 0.0  # TRACK OPT (ALGO): robust backward pass of the imagination. At every imagined step the cotangent that a rollout sends back through the step carry is clipped to pi_gclip times the batch median of its norm. 0 = off (published), 4 = measured
+    gclip_mode: str = ""  # "" (= env XMIMIC_GCLIP_MODE or "median") | median | ffi | sort | bmed | rms | winsor
     pi_gam: float = 0.0  # TRACK OPT (ALGO): the actor's own discount of the imagined rewards. 0 = gamma (published). 1.02 weighs deep imagined rewards more. The terminal value keeps gamma**H
     pi_out_gain: float = 0.01  # scale of the decoder's last weight matrix at the start
     pi_sym: int = 0  # TRACK NN (ALGO): 1 = the policy is exactly left-right equivariant by weight ties (xmimic/sym.py)
@@ -237,6 +238,7 @@ def parse_args(argv=None) -> Config:
     assert cfg.learner == "fast" or (cfg.pi_gclip == 0 and cfg.pi_gam == 0), "--pi_gclip and --pi_gam are read by --learner fast only"
     assert cfg.imag_remat in ("none", "dots", "full"), "--imag_remat must be none, dots or full"
     assert cfg.obs_mode in ("default", "tilt"), "--obs_mode must be default or tilt"
+    assert cfg.gclip_mode in ("", "median", "ffi", "sort", "bmed", "rms", "winsor"), "--gclip_mode invalid"
     assert 0 <= cfg.delay_max_substeps <= 8, "--delay_max_substeps must be in [0, 8] (0..40 ms)"
     norms = ("none", "ln", "rms", "dyt", "ln1", "rms1", "dyt1")
     acts = ("elu", "silu", "gelu", "relu", "mish", "tanh")
