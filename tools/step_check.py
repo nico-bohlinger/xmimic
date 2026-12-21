@@ -59,9 +59,11 @@ def diff(x, r):
     return {"max_abs": float(np.abs(x - r).max()), "rel_l2": float(np.linalg.norm(x - r) / max(np.linalg.norm(r), 1e-30)), "finite": bool(np.isfinite(x).all())}
 
 
-ref = both(fn.step_glue_jax)
+SD = bool(int(os.environ.get("STEP_CHECK_SD", "0")))
+print("strapdown", SD, flush=True)
+ref = both(lambda *a: fn.step_glue_jax(*a, strapdown=SD))
 if RES["available"]:
-    ker = both(fn._step_glue_ffi)
+    ker = both(lambda *a: fn._step_glue_ffi(*a, strapdown=SD))
     for name, args in (("random", (X, y, a, rr, nz, dq0, C, G)), ("small_angle_rows", (X0, y0, a, rr, nz, dq0, C0, G))):
         (o_r, g_r), (o_k, g_k), (o_k2, g_k2) = ref(*args), ker(*args), ker(*args)
         r = {nm: diff(xk, xr) for nm, xk, xr in zip(("X1", "O", "FT", "dX", "dy", "da"), o_k + g_k, o_r + g_r)}
@@ -99,9 +101,9 @@ def timeit(name, f):
     return out
 
 
-o_ref = timeit("jax", chain(fn.step_glue_jax))
+o_ref = timeit("jax", chain(lambda *a: fn.step_glue_jax(*a, strapdown=SD)))
 if RES["available"]:
-    o_ker = timeit("ffi", chain(fn._step_glue_ffi))
+    o_ker = timeit("ffi", chain(lambda *a: fn._step_glue_ffi(*a, strapdown=SD)))
     RES["chain_grad_rel"] = [diff(p, q)["rel_l2"] for p, q in zip(o_ker[1], o_ref[1])]
     RES["chain_loss"] = [float(o_ker[0]), float(o_ref[0])]
     print("chain of 32 steps: loss", RES["chain_loss"], "gradient rel diff (X, ys, a)", RES["chain_grad_rel"], flush=True)

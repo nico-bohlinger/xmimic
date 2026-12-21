@@ -126,7 +126,7 @@ def mtm(A, B):  # rot.mm3(rot.tr3(A), B)
     return [[s3(A[0][i] * B[0][k], A[1][i] * B[1][k], A[2][i] * B[2][k]) for k in range(3)] for i in range(3)]
 
 
-def step_math(X, Y, A, RR, NZ, DQ0, C, sqrt, sin, cos, lt, where):
+def step_math(X, Y, A, RR, NZ, DQ0, C, sqrt, sin, cos, lt, where, strapdown: bool = False):
     """The block on any scalar type. Returns (X1, O, FT) as lists."""
     p, R, v, w, q, qd = X[0:3], [X[3 + 3 * i : 6 + 3 * i] for i in range(3)], X[12:15], X[15:18], X[18 : 18 + J], X[18 + J :]
     rr = [RR[3 * i : 3 * i + 3] for i in range(3)]
@@ -144,7 +144,7 @@ def step_math(X, Y, A, RR, NZ, DQ0, C, sqrt, sin, cos, lt, where):
         c, s = fx / n, fy / n
         return [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
 
-    Yw = yaw(R)
+    Yw = R if strapdown else yaw(R)
     gp = mtv(Yw, [a * v[i] + b * v1[i] for i in range(3)])
     gth = mtv(R, [a * w[i] + b * w1[i] for i in range(3)])
     gq = [a * qd[j] + b * qd1[j] for j in range(J)]
@@ -167,20 +167,24 @@ def step_math(X, Y, A, RR, NZ, DQ0, C, sqrt, sin, cos, lt, where):
     M = mtm(R1, rr)
     o = [(q1[j] - C[C_DQ + j]) - DQ0[j] for j in range(J)] + qd1 + Rtw + [-R1[2][k] for k in range(3)] + list(A) + [M[0][0], M[0][1], M[1][0], M[1][1], M[2][0], M[2][1]]
     O = [((o[k] + NZ[k]) - C[C_BMEAN + k]) / C[C_BSTD + k] for k in range(NO)]
-    # mdp.invariant_features(S1), normalized
-    T6 = mtm(yaw(R1), R1)
-    f = [p1[2]] + [T6[0][0], T6[0][1], T6[1][0], T6[1][1], T6[2][0], T6[2][1]] + mtv(R1, v1) + Rtw + q1 + qd1
+    # mdp.invariant_features(S1, strapdown=strapdown), normalized
+    if strapdown:
+        ori6 = [R1[2][0], R1[2][1], 0.0, R1[2][2], 0.0, 0.0]
+    else:
+        T6 = mtm(yaw(R1), R1)
+        ori6 = [T6[0][0], T6[0][1], T6[1][0], T6[1][1], T6[2][0], T6[2][1]]
+    f = [p1[2]] + ori6 + mtv(R1, v1) + Rtw + q1 + qd1
     FT = [(f[k] - C[C_IMEAN + k]) / C[C_ISTD + k] for k in range(NF)]
     return X1, O, FT
 
 
 # ---------------------------------------------------------------- tape -> statements
-def build():
+def build(strapdown: bool = False):
     t = Tape()
     arr = lambda name, n: [t.inp(name, k) for k in range(n)]  # noqa: E731
     ins = (arr("X", NX), arr("Y", NY), arr("A", J), arr("RR", 9), arr("NZ", NO), arr("DQ0", J), arr("C", NC))
     outs = step_math(*ins, lambda x: fn1("sqrt", x), lambda x: fn1("sin", x), lambda x: fn1("cos", x),
-                     lambda x, c: x.t.node("lt", x.i, x.t.node("const", float(c)).i), sel)  # fmt: skip
+                     lambda x, c: x.t.node("lt", x.i, x.t.node("const", float(c)).i), sel, strapdown=strapdown)  # fmt: skip
     return t, dict(zip(("X1", "O", "FT"), outs))
 
 
@@ -330,13 +334,17 @@ JOINT0 = {("X1", 18), ("X1", 18 + J), ("O", 0), ("O", J), ("O", 2 * J + 6), ("FT
 WM_JOINT0 = {("X1", 18), ("X1", 18 + J), ("FT", 13), ("FT", 13 + J)}
 WM_FL = ["R1", "RtwF+w1", "Rtv+v1", "T6", "p1"]
 WM_BL = ["R1", "RtwF+w1", "Rtv+v1", "T6", "p1"]
+SD_FL = ["R1+gO+T6", "RtwO+RtwF+w1", "Rtv+v1", "MO", "p1"]
+SD_BL = ["R1+gO+T6", "RtwO+RtwF+w1", "Rtv+v1", "MO", "p1"]
+SD_WM_FL = ["R1+T6", "RtwF+w1", "Rtv+v1", "p1"]
+SD_WM_BL = ["R1+T6", "RtwF+w1", "Rtv+v1", "p1"]
 
 
-def layout():
+def layout(strapdown: bool = False):
     cfg = os.environ.get("XM_STEP_CFG", "F6B5-t64")
     f, b = cfg.split("-")[0][: cfg.index("B")], cfg.split("-")[0][cfg.index("B") :]
     mk = lambda names: [set().union(*[GROUPS[x] for x in nm.split("+")]) for nm in names]  # noqa: E731
-    fl, bl = mk(LAYOUTS[f]), mk(LAYOUTS[b])
+    fl, bl = (mk(SD_FL), mk(SD_BL)) if strapdown else (mk(LAYOUTS[f]), mk(LAYOUTS[b]))
     core = set().union(*[GROUPS[x] for x in LAYOUTS["F1"][0].split("+")])
     for lanes in (fl, bl):  # every core output in exactly one lane
         assert set().union(*lanes) == core and sum(len(x) for x in lanes) == len(core), cfg
@@ -363,9 +371,9 @@ def canon(st):  # statements with temporaries renamed by first use and every ind
     return [re.sub(r"\b([tbe])(\d+)\b", lambda m: names.setdefault(m.group(0), f"{m.group(1)}_{len(names)}"), s) for s in st]
 
 
-def gen(lang):
-    t, outs = build()
-    cfg, fl, bl = layout()
+def gen(lang, strapdown: bool = False):
+    t, outs = build(strapdown=strapdown)
+    cfg, fl, bl = layout(strapdown=strapdown)
     F = [fwd_lane(t, outs, sel, lang) for sel in fl]
     Bk = [bwd_lane(t, outs, sel, lang) for sel in bl]
     FJ = fwd_lane(t, outs, JOINT0, lang, True)
@@ -379,11 +387,11 @@ def gen(lang):
     return cfg, F, Bk, FJ, BJ, core_in, len(t.ops)
 
 
-def gen_wm(lang):
+def gen_wm(lang, strapdown: bool = False):
     """Lightweight world-model step (X1 + FT only: zero O, RR, NZ, DQ0, A, GA)."""
-    t, outs = build()
+    t, outs = build(strapdown=strapdown)
     mk = lambda names: [set().union(*[GROUPS[x] for x in nm.split("+")]) for nm in names]  # noqa: E731
-    wfl, wbl = mk(WM_FL), mk(WM_BL)
+    wfl, wbl = mk(SD_WM_FL if strapdown else WM_FL), mk(SD_WM_BL if strapdown else WM_BL)
     WF = [fwd_lane(t, outs, sel, lang) for sel in wfl]
     WB = [bwd_lane(t, outs, sel, lang) for sel in wbl]
     WFJ = fwd_lane(t, outs, WM_JOINT0, lang, True)
@@ -393,20 +401,15 @@ def gen_wm(lang):
     return WF, WB, WFJ, WBJ, core_in
 
 
-def c_text():
-    cfg, F, Bk, FJ, BJ, core_in, n = gen("c")
+def _emit_pair(L, suffix, macro, F, Bk, FJ, BJ, core_in, WF, WB, WFJ, WBJ, wm_core_in, ygrid, TB):
     LF, LB = len(F), len(Bk)
-    opts = cfg.split("-")[1:]
-    ygrid = "y" in opts  # joints as blocks along y with 32 rows per warp (first lane layout). Default: one warp per row, the
-    TB = ([int(o[1:]) for o in opts if o[0] == "t"] + [128])[0]  # thread's place in the warp is the joint (coalesced loads and stores)
-    L = ["// GENERATED by tools/gen_step_kernel.py (do not edit): step kernels of the policy update, layout %s, %d tape nodes." % (cfg, n)]
     ptr = lambda names, const=True: ", ".join(("const " if const else "") + f"float* __restrict__ {x}" for x in names)  # noqa: E731
     pin = lambda arrs: [f"  const float* p{nm} = {nm} + (size_t)row * {w};" for nm, w in arrs] + ["  const float* pC = C;"]  # noqa: E731
     pout = lambda arrs: [f"  float* q{nm} = {nm} + (size_t)row * {w};" for nm, w in arrs]  # noqa: E731
     ind = lambda lines: ["  " + x for x in lines]  # noqa: E731
     # ---- forward
     fin, fout = (("X", NX), ("Y", NY), ("A", J), ("RR", 9), ("NZ", NO), ("DQ0", J)), (("X1", NX), ("O", NO), ("FT", NF))
-    L.append(f'extern "C" __global__ void xm_step_fwd({ptr(["X", "Y", "A", "RR", "NZ", "DQ0", "C"])}, {ptr(["X1", "O", "FT"], False)}, int B) {{')
+    L.append(f'extern "C" __global__ void xm_step{suffix}_fwd({ptr(["X", "Y", "A", "RR", "NZ", "DQ0", "C"])}, {ptr(["X1", "O", "FT"], False)}, int B) {{')
     if ygrid:
         L.append(f"  if (blockIdx.y >= {LF}) {{\n    const int row = blockIdx.x * blockDim.x + threadIdx.x, j = blockIdx.y - {LF};\n    if (row >= B) return;")
     else:
@@ -420,7 +423,7 @@ def c_text():
     L += ["  }", "}"]
     # ---- backward: core blocks = 32 rows, one warp per lane, the lanes' partial sums go through shared memory
     slots = {(l, key): i for i, (l, key) in enumerate((l, key) for l, (_, g) in enumerate(Bk) for key in sorted(g))}
-    L.append(f'extern "C" __global__ void xm_step_bwd({ptr(["X", "Y", "RR", "C", "GX1", "GO", "GFT"])}, {ptr(["GX", "GY", "GA"], False)}, int B) {{')
+    L.append(f'extern "C" __global__ void xm_step{suffix}_bwd({ptr(["X", "Y", "RR", "C", "GX1", "GO", "GFT"])}, {ptr(["GX", "GY", "GA"], False)}, int B) {{')
     bin_, bout = (("X", NX), ("Y", NY), ("RR", 9), ("GX1", NX), ("GO", NO), ("GFT", NF)), (("GX", NX), ("GY", NY), ("GA", J))
     if ygrid:
         L.append("  if (blockIdx.y > 0) {\n    const int row = blockIdx.x * blockDim.x + threadIdx.x, j = blockIdx.y - 1;\n    if (row >= B) return;")
@@ -453,10 +456,9 @@ def c_text():
         L.append("  }")
     L.append("}")
     # ---- lightweight WM-only kernels (X1 + FT only: zero O, RR, NZ, DQ0, A, GA)
-    WF, WB, WFJ, WBJ, wm_core_in = gen_wm("c")
     WLF, WLB = len(WF), len(WB)
     wfin, wfout = (("X", NX), ("Y", NY)), (("X1", NX), ("FT", NF))
-    L.append(f'extern "C" __global__ void xm_step_wm_fwd({ptr(["X", "Y", "C"])}, {ptr(["X1", "FT"], False)}, int B) {{')
+    L.append(f'extern "C" __global__ void xm_step_wm{suffix}_fwd({ptr(["X", "Y", "C"])}, {ptr(["X1", "FT"], False)}, int B) {{')
     L.append(f"  const int NCB = (B + blockDim.x - 1) / blockDim.x;\n  if (blockIdx.x >= {WLF} * NCB) {{")
     L.append(f"    const int row = (blockIdx.x - {WLF} * NCB) * (blockDim.x >> 5) + (threadIdx.x >> 5), j = threadIdx.x & 31;\n    if (row >= B || j >= {J}) return;")
     L += ind(pin(wfin) + pout(wfout)) + ["    " + s for s in WFJ[0]] + [f"    q{nm}[{k} + j] = {v};" for nm, k, v in WFJ[1]] + ["    return;\n  }"]
@@ -467,7 +469,7 @@ def c_text():
     L += ["  }", "}"]
     wslots = {(l, key): i for i, (l, key) in enumerate((l, key) for l, (_, g) in enumerate(WB) for key in sorted(g))}
     wbin, wbout = (("X", NX), ("Y", NY), ("GX1", NX), ("GFT", NF)), (("GX", NX), ("GY", NY))
-    L.append(f'extern "C" __global__ void xm_step_wm_bwd({ptr(["X", "Y", "C", "GX1", "GFT"])}, {ptr(["GX", "GY"], False)}, int B) {{')
+    L.append(f'extern "C" __global__ void xm_step_wm{suffix}_bwd({ptr(["X", "Y", "C", "GX1", "GFT"])}, {ptr(["GX", "GY"], False)}, int B) {{')
     L.append("  const int NC = (B + 31) / 32;\n  if (blockIdx.x >= NC) {")
     L.append(f"    const int row = (blockIdx.x - NC) * (blockDim.x >> 5) + (threadIdx.x >> 5), j = threadIdx.x & 31;\n    if (row >= B || j >= {J}) return;")
     L += ind(pin(wbin) + pout(wbout)) + ["    " + s for s in WBJ[0]]
@@ -499,15 +501,32 @@ def c_text():
         gf, gb = f"{LF} * (((B) + {TB - 1}) / {TB}) + ((B) * 32 + {TB - 1}) / {TB}, 1", f"((B) + 31) / 32 + ((B) + {LB - 1}) / {LB}, 1"
     wgf = f"{WLF} * (((B) + {TB - 1}) / {TB}) + ((B) * 32 + {TB - 1}) / {TB}, 1"
     wgb = f"((B) + 31) / 32 + ((B) + {WLB - 1}) / {WLB}, 1"
-    consts = (f"#define KSTEP_FWD_GRID(B) {gf}\n#define KSTEP_BWD_GRID(B) {gb}\nstatic const int KSTEP_FWD_TB = {TB}, KSTEP_BWD_TB = {32 * LB};\n"
-              f"#define KSTEP_WM_FWD_GRID(B) {wgf}\n#define KSTEP_WM_BWD_GRID(B) {wgb}\nstatic const int KSTEP_WM_FWD_TB = {TB}, KSTEP_WM_BWD_TB = {32 * WLB};\n")
-    stats = dict(cfg=cfg, nodes=n, fwd=[len(st) for st, _ in F], bwd=[len(st) for st, _ in Bk], joint_fwd=len(FJ[0]), joint_bwd=len(BJ[0]), slots=len(slots),
-                 wm_fwd=[len(st) for st, _ in WF], wm_bwd=[len(st) for st, _ in WB], wm_jfwd=len(WFJ[0]), wm_jbwd=len(WBJ[0]))
-    return "\n".join(L) + "\n", consts, stats
+    consts = (f"#define KSTEP{macro}_FWD_GRID(B) {gf}\n#define KSTEP{macro}_BWD_GRID(B) {gb}\nstatic const int KSTEP{macro}_FWD_TB = {TB}, KSTEP{macro}_BWD_TB = {32 * LB};\n"
+              f"#define KSTEP{macro}_WM_FWD_GRID(B) {wgf}\n#define KSTEP{macro}_WM_BWD_GRID(B) {wgb}\nstatic const int KSTEP{macro}_WM_FWD_TB = {TB}, KSTEP{macro}_WM_BWD_TB = {32 * WLB};\n")
+    return consts, len(slots)
 
 
-def py_funcs():
-    cfg, F, Bk, FJ, BJ, core_in, _ = gen("py")
+def c_text():
+    cfg, F, Bk, FJ, BJ, core_in, n = gen("c", strapdown=False)
+    WF, WB, WFJ, WBJ, wm_core_in = gen_wm("c", strapdown=False)
+    _, SF, SBk, SFJ, SBJ, sc_in, sn = gen("c", strapdown=True)
+    WSF, WSB, WSFJ, WSBJ, wsc_in = gen_wm("c", strapdown=True)
+    opts = cfg.split("-")[1:]
+    ygrid = "y" in opts
+    TB = ([int(o[1:]) for o in opts if o[0] == "t"] + [128])[0]
+    L = ["// GENERATED by tools/gen_step_kernel.py (do not edit): step kernels (standard + strapdown), layout %s, nodes %d/%d." % (cfg, n, sn)]
+    consts_std, slots_std = _emit_pair(L, "", "", F, Bk, FJ, BJ, core_in, WF, WB, WFJ, WBJ, wm_core_in, ygrid, TB)
+    consts_sd, slots_sd = _emit_pair(L, "_sd", "_SD", SF, SBk, SFJ, SBJ, sc_in, WSF, WSB, WSFJ, WSBJ, wsc_in, ygrid, TB)
+    stats = dict(cfg=cfg, nodes=(n, sn), fwd=[len(st) for st, _ in F], bwd=[len(st) for st, _ in Bk],
+                 sd_fwd=[len(st) for st, _ in SF], sd_bwd=[len(st) for st, _ in SBk],
+                 wm_fwd=[len(st) for st, _ in WF], wm_bwd=[len(st) for st, _ in WB],
+                 sd_wm_fwd=[len(st) for st, _ in WSF], sd_wm_bwd=[len(st) for st, _ in WSB],
+                 slots=(slots_std, slots_sd))
+    return "\n".join(L) + "\n", consts_std + consts_sd, stats
+
+
+def py_funcs(strapdown: bool = False):
+    cfg, F, Bk, FJ, BJ, core_in, _ = gen("py", strapdown=strapdown)
     body = lambda st: "".join("    " + s + "\n" for s in st)  # noqa: E731
     src = ""
     for i, (st, stores) in enumerate(F + [FJ]):
@@ -548,74 +567,77 @@ def check():
         return [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y), 2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
                 2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]  # fmt: skip
 
-    fwd, bwd = py_funcs()
-    ref = lambda *a: step_math(*a, math.sqrt, math.sin, math.cos, lambda x, c: x < c, lambda c, x, y: x if c else y)  # noqa: E731
-    worst_f = worst_g = 0.0
-    for case in range(6):
-        X = g(3) + rot() + g(3) + g(3, 2.0) + g(J, 0.5) + g(J, 3.0)
-        Y = g(NY, 0.0 if case == 5 else 1.0)  # case 5: a zero increment and zero velocities (the small-angle branch)
-        if case == 5:
-            X[15:18] = [0.0, 0.0, 0.0]
-        A, RR, NZ, DQ0 = g(J), rot(), g(NO, 0.1), g(J, 0.05)
-        C = [abs(x) * 0.05 + 0.01 for x in g(NY)] + ([0.0] * NY if case == 5 else g(NY, 0.01)) + g(J, 0.3) + g(NO) + [abs(x) + 0.5 for x in g(NO)] + g(NF) + [abs(x) + 0.5 for x in g(NF)]
-        o1, o2 = fwd(X, Y, A, RR, NZ, DQ0, C), ref(X, Y, A, RR, NZ, DQ0, C)
-        for a_, b_ in zip(o1, o2):
-            worst_f = max(worst_f, max(abs(x - y) for x, y in zip(a_, b_)))
-        G = (g(NX), g(NO), g(NF))
-        gx, gy, ga = bwd(X, Y, RR, C, *G)
-        loss = lambda X_, Y_, A_: sum(sum(c * v for c, v in zip(G[i], o)) for i, o in enumerate(ref(X_, Y_, A_, RR, NZ, DQ0, C)))  # noqa: E731
-        for which, base, grad in ((0, X, gx), (1, Y, gy), (2, A, ga)):
-            for k in range(len(base)):
-                h = 1e-6
-                args = [list(X), list(Y), list(A)]
-                args[which][k] += h
-                lp = loss(*args)
-                args[which][k] -= 2 * h
-                fd = (lp - loss(*args)) / (2 * h)
-                worst_g = max(worst_g, abs(fd - grad[k]) / (1.0 + abs(fd)))
-        print(f"case {case}: forward max abs diff {worst_f:.3e}, gradient max rel diff against finite differences {worst_g:.3e}")
-    ok = worst_f < 1e-12 and worst_g < 1e-5
-    # Verify lightweight WM-only step (X1 + FT only)
-    WF, WB, WFJ, WBJ, _ = gen_wm("py")
-    body = lambda st: "".join("    " + s + "\n" for s in st)
-    wsrc = ""
-    for i, (st, stores) in enumerate(WF + [WFJ]):
-        wsrc += f"def wf{i}(X, Y, C, X1, FT, j=0):\n" + body(st) + "".join(f"    {nm}[{k} + j] = {v}\n" for nm, k, v in stores)
-    for i, (st, gd) in enumerate(WB + [WBJ]):
-        wsrc += f"def wb{i}(X, Y, C, GX1, GFT, G, j=0):\n" + body(st) + "".join(f"    G[('{a}', {k} + j)] = G.get(('{a}', {k} + j), 0.0) + {v}\n" for (a, k), v in sorted(gd.items()))
-    wns = {"math": math}
-    exec(wsrc, wns)
-    worst_wf = worst_wg = 0.0
-    for case in range(3):
-        X = g(3) + rot() + g(3) + g(3, 2.0) + g(J, 0.5) + g(J, 3.0)
-        Y = g(NY, 1.0)
-        C = [abs(x) * 0.05 + 0.01 for x in g(NY)] + g(NY, 0.01) + g(J, 0.3) + g(NO) + [abs(x) + 0.5 for x in g(NO)] + g(NF) + [abs(x) + 0.5 for x in g(NF)]
-        X1w, FTw = [None] * NX, [None] * NF
-        for i in range(len(WF)):
-            wns[f"wf{i}"](X, Y, C, X1w, FTw)
-        for j in range(J):
-            wns[f"wf{len(WF)}"](X, Y, C, X1w, FTw, j)
-        rX1, _, rFT = ref(X, Y, [0.0] * J, rot(), [0.0] * NO, [0.0] * J, C)
-        worst_wf = max(worst_wf, max(abs(a - b) for a, b in zip(X1w, rX1)), max(abs(a - b) for a, b in zip(FTw, rFT)))
-        GX1, GFT = g(NX), g(NF)
-        Gw = {}
-        for i in range(len(WB)):
-            wns[f"wb{i}"](X, Y, C, GX1, GFT, Gw)
-        for j in range(J):
-            wns[f"wb{len(WB)}"](X, Y, C, GX1, GFT, Gw, j)
-        gxw, gyw = [Gw[("X", k)] for k in range(NX)], [Gw[("Y", k)] for k in range(NY)]
-        wloss = lambda X_, Y_: (lambda o: sum(c * v for c, v in zip(GX1, o[0])) + sum(c * v for c, v in zip(GFT, o[2])))(ref(X_, Y_, [0.0] * J, rot(), [0.0] * NO, [0.0] * J, C))
-        for which, base, grad in ((0, X, gxw), (1, Y, gyw)):
-            for k in range(len(base)):
-                h = 1e-6
-                args = [list(X), list(Y)]
-                args[which][k] += h
-                lp = wloss(*args)
-                args[which][k] -= 2 * h
-                fd = (lp - wloss(*args)) / (2 * h)
-                worst_wg = max(worst_wg, abs(fd - grad[k]) / (1.0 + abs(fd)))
-    print(f"wm_step: forward max abs diff {worst_wf:.3e}, gradient max rel diff {worst_wg:.3e}")
-    ok = ok and worst_wf < 1e-12 and worst_wg < 1e-5
+    ok = True
+    for sd in (False, True):
+        tag = "strapdown" if sd else "std"
+        fwd, bwd = py_funcs(strapdown=sd)
+        ref = lambda *a, _sd=sd: step_math(*a, math.sqrt, math.sin, math.cos, lambda x, c: x < c, lambda c, x, y: x if c else y, strapdown=_sd)  # noqa: E731
+        worst_f = worst_g = 0.0
+        for case in range(6):
+            X = g(3) + rot() + g(3) + g(3, 2.0) + g(J, 0.5) + g(J, 3.0)
+            Y = g(NY, 0.0 if case == 5 else 1.0)  # case 5: a zero increment and zero velocities (the small-angle branch)
+            if case == 5:
+                X[15:18] = [0.0, 0.0, 0.0]
+            A, RR, NZ, DQ0 = g(J), rot(), g(NO, 0.1), g(J, 0.05)
+            C = [abs(x) * 0.05 + 0.01 for x in g(NY)] + ([0.0] * NY if case == 5 else g(NY, 0.01)) + g(J, 0.3) + g(NO) + [abs(x) + 0.5 for x in g(NO)] + g(NF) + [abs(x) + 0.5 for x in g(NF)]
+            o1, o2 = fwd(X, Y, A, RR, NZ, DQ0, C), ref(X, Y, A, RR, NZ, DQ0, C)
+            for a_, b_ in zip(o1, o2):
+                worst_f = max(worst_f, max(abs(x - y) for x, y in zip(a_, b_)))
+            G = (g(NX), g(NO), g(NF))
+            gx, gy, ga = bwd(X, Y, RR, C, *G)
+            loss = lambda X_, Y_, A_: sum(sum(c * v for c, v in zip(G[i], o)) for i, o in enumerate(ref(X_, Y_, A_, RR, NZ, DQ0, C)))  # noqa: E731
+            for which, base, grad in ((0, X, gx), (1, Y, gy), (2, A, ga)):
+                for k in range(len(base)):
+                    h = 1e-6
+                    args = [list(X), list(Y), list(A)]
+                    args[which][k] += h
+                    lp = loss(*args)
+                    args[which][k] -= 2 * h
+                    fd = (lp - loss(*args)) / (2 * h)
+                    worst_g = max(worst_g, abs(fd - grad[k]) / (1.0 + abs(fd)))
+            print(f"[{tag}] case {case}: forward max abs diff {worst_f:.3e}, gradient max rel diff against finite differences {worst_g:.3e}")
+        ok = ok and worst_f < 1e-12 and worst_g < 1e-5
+        # Verify lightweight WM-only step (X1 + FT only)
+        WF, WB, WFJ, WBJ, _ = gen_wm("py", strapdown=sd)
+        body = lambda st: "".join("    " + s + "\n" for s in st)
+        wsrc = ""
+        for i, (st, stores) in enumerate(WF + [WFJ]):
+            wsrc += f"def wf{i}(X, Y, C, X1, FT, j=0):\n" + body(st) + "".join(f"    {nm}[{k} + j] = {v}\n" for nm, k, v in stores)
+        for i, (st, gd) in enumerate(WB + [WBJ]):
+            wsrc += f"def wb{i}(X, Y, C, GX1, GFT, G, j=0):\n" + body(st) + "".join(f"    G[('{a}', {k} + j)] = G.get(('{a}', {k} + j), 0.0) + {v}\n" for (a, k), v in sorted(gd.items()))
+        wns = {"math": math}
+        exec(wsrc, wns)
+        worst_wf = worst_wg = 0.0
+        for case in range(3):
+            X = g(3) + rot() + g(3) + g(3, 2.0) + g(J, 0.5) + g(J, 3.0)
+            Y = g(NY, 1.0)
+            C = [abs(x) * 0.05 + 0.01 for x in g(NY)] + g(NY, 0.01) + g(J, 0.3) + g(NO) + [abs(x) + 0.5 for x in g(NO)] + g(NF) + [abs(x) + 0.5 for x in g(NF)]
+            X1w, FTw = [None] * NX, [None] * NF
+            for i in range(len(WF)):
+                wns[f"wf{i}"](X, Y, C, X1w, FTw)
+            for j in range(J):
+                wns[f"wf{len(WF)}"](X, Y, C, X1w, FTw, j)
+            rX1, _, rFT = ref(X, Y, [0.0] * J, rot(), [0.0] * NO, [0.0] * J, C)
+            worst_wf = max(worst_wf, max(abs(a - b) for a, b in zip(X1w, rX1)), max(abs(a - b) for a, b in zip(FTw, rFT)))
+            GX1, GFT = g(NX), g(NF)
+            Gw = {}
+            for i in range(len(WB)):
+                wns[f"wb{i}"](X, Y, C, GX1, GFT, Gw)
+            for j in range(J):
+                wns[f"wb{len(WB)}"](X, Y, C, GX1, GFT, Gw, j)
+            gxw, gyw = [Gw[("X", k)] for k in range(NX)], [Gw[("Y", k)] for k in range(NY)]
+            wloss = lambda X_, Y_: (lambda o: sum(c * v for c, v in zip(GX1, o[0])) + sum(c * v for c, v in zip(GFT, o[2])))(ref(X_, Y_, [0.0] * J, rot(), [0.0] * NO, [0.0] * J, C))
+            for which, base, grad in ((0, X, gxw), (1, Y, gyw)):
+                for k in range(len(base)):
+                    h = 1e-6
+                    args = [list(X), list(Y)]
+                    args[which][k] += h
+                    lp = wloss(*args)
+                    args[which][k] -= 2 * h
+                    fd = (lp - wloss(*args)) / (2 * h)
+                    worst_wg = max(worst_wg, abs(fd - grad[k]) / (1.0 + abs(fd)))
+        print(f"[{tag}] wm_step: forward max abs diff {worst_wf:.3e}, gradient max rel diff {worst_wg:.3e}")
+        ok = ok and worst_wf < 1e-12 and worst_wg < 1e-5
     print("GEN_CHECK", "PASS" if ok else "FAIL")
     return ok
 

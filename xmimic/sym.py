@@ -102,8 +102,24 @@ def _widths(s):
     return tuple(int(x) for x in s.split(","))
 
 
+def tracked_body_vec_map(tracked_bodies):
+    """Exact sagittal mirror map (perm, sign) for flattened tracked-body 3D position errors (e_body)."""
+    names = list(tracked_bodies)
+    perm, sign = [], []
+    M = (1.0, -1.0, 1.0)
+    for n in names:
+        partner = n.replace("left_", "@").replace("right_", "left_").replace("@", "right_")
+        pi = names.index(partner)
+        for k in range(3):
+            perm.append(3 * pi + k)
+            sign.append(M[k])
+    p, s = np.asarray(perm, dtype=np.int64), np.asarray(sign, dtype=np.float32)
+    assert np.array_equal(p[p], np.arange(len(p))) and np.array_equal(s[p], s), "tracked_bodies mirror map is not an involution"
+    return p, s
+
+
 def build(xm):
-    """The signed permutations of every network input and output, and the per-layer maps of the policy and world model."""
+    """The signed permutations of every network input and output, and the per-layer maps of the policy, world model and critic."""
     c, J, mir, L = xm.cfg, xm.J, xm.mirror, xm.layout
     PJ = (np.asarray(mir.perm), np.asarray(mir.sign, np.float32))
     V, W = _ident(3, M3), _ident(3, -M3)  # a vector and a pseudovector (angular velocity, rotation vector) in a mirrored frame
@@ -114,21 +130,28 @@ def build(xm):
     xs[jo] = PJ[1]
     xs[L.com.start + 1] = -1.0
     XI = (xp, xs)
+    inv = cat(_ident(1), R6, V, W, PJ, PJ)
     obs = cat(PJ, PJ, W, V, PJ, R6)  # mdp.obs: q, qd, body angular velocity, projected gravity, previous action, ref orientation
     goal = cat(*([cat(V, R6, V, W, PJ, PJ)] * c.goal_frames))  # motion.goal, per future frame
-    wm_in = cat(_ident(1), R6, V, W, PJ, PJ, PJ, XI)  # nets.wm_inputs: invariant features, action, context
+    wm_in = cat(inv, PJ, XI)  # nets.wm_inputs: invariant features, action, context
     wm_out = cat(V, W, V, W, PJ, PJ)  # nets.increments and nets.wm_targets
+    ebody = tracked_body_vec_map(xm.meta["tracked_bodies"])
+    crit_in = cat(inv, PJ, ebody, V, R6, XI, goal)
+    crit_out = _ident(int(c.critic_hlg_atoms) if getattr(c, "critic_hlg", 0) else 1)
     z = swap(c.z_dim)
     dec_in = cat(z, *([obs] * c.hist))
 
     def chain(first, hidden, last):
         return [first] + [swap(h) for h in hidden] + [last]
 
-    maps = {"obs": obs, "goal": goal, "wm_in": wm_in, "wm_out": wm_out, "act": PJ, "xi": XI,
+    maps = {"obs": obs, "goal": goal, "wm_in": wm_in, "wm_out": wm_out, "critic_in": crit_in, "critic_body": ebody,
+            "act": PJ, "xi": XI,
             "pi": {"enc": chain(goal, _widths(c.enc_hidden), z), "dec": chain(dec_in, _widths(c.dec_hidden), PJ)},
-            "wm": {"net": chain(wm_in, _widths(c.wm_hidden), wm_out)}}  # fmt: skip
+            "wm": {"net": chain(wm_in, _widths(c.wm_hidden), wm_out)},
+            "critic": {"net": chain(crit_in, _widths(getattr(c, "critic_hidden", "256,128")), crit_out)}}  # fmt: skip
     assert len(obs[0]) == xm.obs_dim and len(goal[0]) == xm.goal_dim and len(wm_in[0]) == xm.wm_in and len(wm_out[0]) == xm.wm_out
-    for k in ("obs", "goal", "wm_in", "wm_out", "act", "xi"):
+    assert len(crit_in[0]) == xm.critic_in
+    for k in ("obs", "goal", "wm_in", "wm_out", "critic_in", "act", "xi"):
         p, s = maps[k]
         assert np.array_equal(p[p], np.arange(len(p))) and np.array_equal(s[p], s), f"mirror map {k} is not an involution"
     return maps
@@ -223,17 +246,27 @@ def check(xm, maps, verbose=True):
     om = mdp.obs(types.SimpleNamespace(root_R=Rref * Mm), Sm, am, xim, f)
     res.append(("obs", *_err(om, app(o, maps["obs"]))))
     # 3. world-model inputs and targets
+    sd = bool(getattr(c, "wm_strapdown", 0))
     xin, xinm = L.normalize(xi), L.normalize(xim)
-    res.append(("wm_in", *_err(nets.wm_inputs(Sm, am, xinm), app(nets.wm_inputs(S, a, xin), maps["wm_in"]))))
-    res.append(("wm_targets", *_err(nets.wm_targets(Sm, S1m, CONTROL_DT), app(nets.wm_targets(S, S1, CONTROL_DT), maps["wm_out"]))))
-    res.append(("increments", *_err(nets.increments(Sm, S1m), app(nets.increments(S, S1), maps["wm_out"]))))
+    res.append(("wm_in", *_err(nets.wm_inputs(Sm, am, xinm, strapdown=sd), app(nets.wm_inputs(S, a, xin, strapdown=sd), maps["wm_in"]))))
+    res.append(("wm_targets", *_err(nets.wm_targets(Sm, S1m, CONTROL_DT, strapdown=sd), app(nets.wm_targets(S, S1, CONTROL_DT, strapdown=sd), maps["wm_out"]))))
+    res.append(("increments", *_err(nets.increments(Sm, S1m, strapdown=sd), app(nets.increments(S, S1, strapdown=sd), maps["wm_out"]))))
     # 4. the goal, on the real motion library and its mirror image
     mo = xm.motion
+    tb = list(xm.meta["tracked_bodies"])
+    bperm = np.asarray([tb.index(n.replace("left_", "@").replace("right_", "left_").replace("@", "right_")) for n in tb], dtype=np.int64)
     mom = dataclasses.replace(mo, goal_tab=None, root_p=mo.root_p * M3, root_R=mo.root_R * Mm, root_v_local=mo.root_v_local * M3,
-                              root_w_local=mo.root_w_local * (-M3), q=mir.joints(mo.q), qd=mir.joints(mo.qd))  # fmt: skip
+                              root_w_local=mo.root_w_local * (-M3), q=mir.joints(mo.q), qd=mir.joints(mo.qd),
+                              body_p=mo.body_p[:, bperm, :] * M3)  # fmt: skip
     fr = jnp.arange(0, min(int(mo.num_frames), 6000), 31)
     g = mo.goal(fr, c.goal_frames)
     res.append(("goal", *_err(mom.goal(fr, c.goal_frames), app(g, maps["goal"]))))
+    # 4b. critic input features (invariance under sagittal mirror)
+    frN = fr[: min(N, len(fr))]
+    SN, SNm, xiN, xiNm = (jax.tree.map(lambda x: x[: len(frN)], t) for t in (S, Sm, xin, xinm))
+    cf1 = jnp.concatenate((mdp.critic_features(mo, SN, frN, xiN), mo.goal(frN, c.goal_frames)), -1)
+    cf2 = jnp.concatenate((mdp.critic_features(mom, SNm, frN, xiNm), mom.goal(frN, c.goal_frames)), -1)
+    res.append(("critic_in", *_err(cf2, app(cf1, maps["critic_in"]))))
     # 5. the default pose and the action scale must be mirror symmetric (the reference skip of the policy)
     q0, alpha = f32(xm.ref[1]), f32(xm.ref[2])
     res.append(("default_q", *_err(mir.joints(q0), q0)))
@@ -243,7 +276,7 @@ def check(xm, maps, verbose=True):
     mm_out, nets.MM_OUT = nets.MM_OUT, jnp.float32
     try:
         key = jax.random.PRNGKey(123)
-        k1, k2 = jax.random.split(key)
+        k1, k2, k3 = jax.random.split(key, 3)
         rstat = lambda n, m: rn({"mean": f32(0.3 * rng.normal(size=n)), "var": f32(rng.uniform(0.5, 2.0, size=n)), "count": f32(1.0)}, m)  # noqa: E731
         pi0, _ = nets.pi_init(k1, xm.obs_dim, xm.goal_dim, J, c.hist, z_dim=c.z_dim, enc_hidden=_widths(c.enc_hidden),
                               dec_hidden=_widths(c.dec_hidden), norm=c.pi_norm, out_gain=1.0)  # fmt: skip
@@ -260,11 +293,22 @@ def check(xm, maps, verbose=True):
         wmb = {"in_norm": rstat(xm.wm_in, maps["wm_in"]), "out_norm": rstat(xm.wm_out, maps["wm_out"]), "inc_norm": rstat(xm.wm_out, maps["wm_out"])}
         wmb["out_norm"] = {**wmb["out_norm"], "var": wmb["out_norm"]["var"] * 1e-2, "mean": wmb["out_norm"]["mean"] * 1e-1}
         for name, p in (("wm untied (reference, must be large)", wm0), ("wm tied", proj_tree(wm0, maps["wm"], init=True))):
-            T1 = nets.wm_step(p, wmb, S, a, xin, CONTROL_DT)
-            T2 = nets.wm_step(p, wmb, Sm, am, xinm, CONTROL_DT)
+            T1 = nets.wm_step(p, wmb, S, a, xin, CONTROL_DT, strapdown=sd)
+            T2 = nets.wm_step(p, wmb, Sm, am, xinm, CONTROL_DT, strapdown=sd)
             T1m = mir.state(T1)
             e = max(_err(x, y)[0] for x, y in zip(T2, T1m))
             res.append((name, e, 1.0))
+        c_hlg = bool(getattr(c, "critic_hlg", 0))
+        c_out = int(getattr(c, "critic_hlg_atoms", 51)) if c_hlg else 1
+        c_vlim = 10.0 if c_hlg else None
+        cr0, _ = nets.critic_init(k3, xm.critic_in, norm=c.critic_norm, hidden=_widths(getattr(c, "critic_hidden", "256,128")), out_dim=c_out)
+        crb = {"norm": rstat(xm.critic_in, maps["critic_in"])}
+        cx = f32(rng.normal(size=(N, xm.critic_in)))
+        cxm = app(cx, maps["critic_in"])
+        for name, p in (("critic untied (reference, must be large)", cr0), ("critic tied", proj_tree(cr0, maps["critic"], init=True))):
+            v1 = nets.critic_apply(p, crb, cx, hlg_v_lim=c_vlim)
+            v2 = nets.critic_apply(p, crb, cxm, hlg_v_lim=c_vlim)
+            res.append((name, *_err(v2, v1)))
     finally:
         nets.MM_OUT = mm_out
     for name, e, scale in res:

@@ -37,6 +37,13 @@ class Config:
     gamma: float = 0.99
     lam: float = 0.95
     action_noise: float = 0.1
+    action_noise_end: float = -1.0  # >=0: linearly decay action_noise to this value over action_noise_decay_at..+len
+    action_noise_decay_at: int = 200
+    action_noise_decay_len: int = 400
+    wspace_std: float = 0.0  # >0: PSSVF antithetic multiplicative uniform weight-space noise on dec[-1] during collection
+    wspace_end: float = -1.0  # >=0: linearly decay wspace_std to this value over action_noise_decay_at..+len
+    wspace_radial_cap: float = 0.50
+    wspace_resample: int = 100
     critic_epochs: int = 5
     critic_minibatches: int = 4
     wm_hidden: str = "1024,1024,1024"
@@ -74,7 +81,8 @@ class Config:
     hard_lead: int = 50  # static: frames of lead-in (50 = one second)
     hard_pi_p: float = 1.0  # runtime: chance that a hard candidate is preferred for an imagination start (0 = uniform again)
     hard_wm_p: float = 1.0  # runtime: the same for the world-model windows
-    hard_follow: float = 0.0  # static (one-card form): chance that a window candidate in a bin where the policy fails NOW is preferred like a hard frame (0 = off)
+    hard_follow: float = 0.0  # static: chance that a window candidate in a bin where the policy fails NOW is preferred like a hard frame (0 = off)
+    hard_follow_pi: float = 0.0  # static: chance that an imagination-start candidate in a failing bin is preferred like a hard frame (0 = off)
     census: int = 0  # 1 (1GPU layout): log per-bin world-steps, terminations, timeouts, resets and the reset statistics
     pi_beta1: float = 0.9
     pi_mom: float = 0.95  # Muon momentum for policy hidden matrices (0.95 = published)
@@ -84,6 +92,15 @@ class Config:
     pi_normuon: int = 0  # 1: NorMuon per-column RMS equalization on policy hidden matrices
     wm_normuon: int = 0  # 1: NorMuon per-column RMS equalization on world-model hidden matrices
     critic_muon: int = 0  # 1: apply Muon (with ns_steps/ns_polar) to critic hidden matrices
+    critic_normuon: int = 0  # 1: NorMuon per-column RMS equalization on critic hidden matrices (with critic_muon=1)
+    critic_hidden: str = "256,128"  # critic MLP hidden widths
+    critic_sym: int = 0  # 1: exact sagittal mirror invariance for the critic (xmimic/sym.py)
+    critic_hlg: int = 0  # 1: HL-Gauss distributional critic over [-v_lim, v_lim]
+    critic_hlg_atoms: int = 51
+    critic_hlg_zero_init: int = 1  # 1: zero last-layer weights & center bias on E[V]=0
+    critic_hlg_sigma: float = 0.75
+    critic_hlg_vlim: float = 0.0  # 0 = MAX_STEP_REWARD / (1 - gamma)
+    critic_vclip_sym: int = 0  # 1: symmetric clip(V, -v_lim, v_lim) instead of one-sided minimum(V, v_lim)
     pi_clip_value: float = 0.1  # elementwise policy-gradient clip
     pi_ema: float = 0.995  # weight average of the policy; the average is the deployed and evaluated policy
     pi_ema_warm: float = 0.0  # >0: EMA decay warm-up min(pi_ema, (1 + t) / (K + t)) after t policy updates (0: fixed pi_ema)
@@ -95,7 +112,11 @@ class Config:
     warmup_steps: int = 64  # collection steps before the first update
     contact_reward: float = 0.25
     wm_mirror: float = 0.5  # share of each world-model batch mirrored left-right
-    pi_lr_mult: float = 4.0  # policy LR multiplier until the decay trigger, then ramped down to 1 over lr_decay_len
+    pi_lr_mult: float = 4.0  # policy LR multiplier until the decay trigger, then ramped down to pi_lr_end over lr_decay_len
+    pi_lr_end: float = 1.0  # target policy LR multiplier at end of decay (1.0 = v3 default)
+    pi_lr_cos: int = 0  # 1: cosine ramp from pi_lr_mult to pi_lr_end over lr_decay_len (0: linear)
+    lr_decay_fix: int = 0  # 1: allow lr_decay_by to fire even when lr_decay_ret == 0 (fixes v3 dead-trigger bug)
+    pi_wd: float = 0.0  # >0: decoupled weight decay on 2D policy weight matrices (MuonW/AdamW)
     lr_decay_interval: int = 0  # 0 preserves log_every. Use 50 to reproduce the short-run trigger window.
     lr_decay_ret: float = 0.75  # decay trigger: mean episode return of a decision window reaches this ...
     lr_decay_len: int = 300
@@ -197,6 +218,10 @@ class Config:
     reset_keep_sq: int = 0  # 1: effort-squared rehearsal memory (soft^2 instead of soft) in reset mixture
     wm_huber: float = 0.0  # >0: pseudo-Huber delta in wm_loss (0 = MSE; dampens rare contact-spike outliers)
     wm_step_gamma: float = 1.0  # geometric weight wm_step_gamma**j across wm_window steps (1.0 = uniform)
+    wm_strapdown: int = 0  # 1: singularity-free SO(3) body-frame strapdown world model (policy obs/goal untouched)
+    st_term: int = 0  # 1: straight-through forward-sharp / backward-smooth sigmoid in mdp.soft_termination
+    st_term_sharp: float = 0.25  # forward temp / backward temp ratio for st_term=1
+    pi_term_credit: int = 1  # 0: stop_gradient(d) in imagined actor return (critic still sees d)
 
     @property
     def gpus(self) -> int:
@@ -242,4 +267,6 @@ def parse_args(argv=None) -> Config:
     acts = ("elu", "silu", "gelu", "relu", "mish", "tanh")
     assert cfg.pi_norm in norms and cfg.wm_norm in norms and cfg.critic_norm in norms, f"norms must be one of {norms}"
     assert cfg.pi_act in acts and cfg.wm_act in acts and cfg.critic_act in acts, f"activations must be one of {acts}"
+    assert cfg.pi_wd >= 0.0 and cfg.pi_lr_end >= 0.0 and cfg.critic_hlg_atoms >= 3, "invalid pi_wd/pi_lr_end/critic_hlg_atoms"
+    assert cfg.st_term_sharp > 0.0 and cfg.wspace_std >= 0.0 and cfg.wspace_radial_cap > 0.0, "invalid st_term_sharp/wspace"
     return cfg

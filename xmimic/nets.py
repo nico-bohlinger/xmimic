@@ -181,52 +181,56 @@ def wm_init(key, in_dim: int, out_dim: int, hidden=(1024, 1024, 1024), norm: str
     return {"net": layers}, {"in_norm": rn_init(in_dim), "out_norm": rn_init(out_dim), "inc_norm": rn_init(out_dim)}
 
 
-def wm_inputs(S, a, xi_n):
-    return jnp.concatenate((invariant_features(S), a, xi_n), -1)
+def wm_inputs(S, a, xi_n, strapdown: bool = False):
+    return jnp.concatenate((invariant_features(S, strapdown=strapdown), a, xi_n), -1)
 
 
-def _drift(S, v1, w1, qd1, dt):
+def _drift(S, v1, w1, qd1, dt, strapdown: bool = False):
     p, R, v, w, q, qd = S
     a, b = dt * (1 - DRIFT_W), dt * DRIFT_W
-    return mv3(tr3(yaw_mat(R)), a * v + b * v1), mv3(tr3(R), a * w + b * w1), a * qd + b * qd1
+    H = R if strapdown else yaw_mat(R)
+    return mv3(tr3(H), a * v + b * v1), mv3(tr3(R), a * w + b * w1), a * qd + b * qd1
 
 
-def increments(S, S1):
+def increments(S, S1, strapdown: bool = False):
     p, R, v, w, q, qd = S
     p1, R1, v1, w1, q1, qd1 = S1
     Rt = tr3(R)
-    return jnp.concatenate((mv3(tr3(yaw_mat(R)), p1 - p), so3_log(mm3(Rt, R1)), mv3(Rt, v1 - v), mv3(Rt, w1 - w), q1 - q, qd1 - qd), -1)
+    Ht = Rt if strapdown else tr3(yaw_mat(R))
+    return jnp.concatenate((mv3(Ht, p1 - p), so3_log(mm3(Rt, R1)), mv3(Rt, v1 - v), mv3(Rt, w1 - w), q1 - q, qd1 - qd), -1)
 
 
-def wm_targets(S, S1, dt):
-    inc = increments(S, S1)
+def wm_targets(S, S1, dt, strapdown: bool = False):
+    inc = increments(S, S1, strapdown=strapdown)
     J = S[4].shape[-1]
     dp, dth, dv, dw, dq, dqd = jnp.split(inc, np.cumsum([3, 3, 3, 3, J])[:5], -1)
-    gp, gth, gq = _drift(S, S1[2], S1[3], S1[5], dt)
+    gp, gth, gq = _drift(S, S1[2], S1[3], S1[5], dt, strapdown=strapdown)
     return jnp.concatenate((dp - gp, dth - gth, dv, dw, dq - gq, dqd), -1)
 
 
-def wm_integrate(S, d, dt):
+def wm_integrate(S, d, dt, strapdown: bool = False):
     p, R, v, w, q, qd = S
     J = q.shape[-1]
     dp, dth, dv, dw, dq, dqd = jnp.split(d, np.cumsum([3, 3, 3, 3, J])[:5], -1)
     v1, w1, qd1 = v + mv3(R, dv), w + mv3(R, dw), qd + dqd
-    gp, gth, gq = _drift(S, v1, w1, qd1, dt)
-    return p + mv3(yaw_mat(R), dp + gp), mm3(R, so3_exp(dth + gth)), v1, w1, q + dq + gq, qd1
+    gp, gth, gq = _drift(S, v1, w1, qd1, dt, strapdown=strapdown)
+    H = R if strapdown else yaw_mat(R)
+    return p + mv3(H, dp + gp), mm3(R, so3_exp(dth + gth)), v1, w1, q + dq + gq, qd1
 
 
-def wm_step(params, bufs, S, a, xi_n, dt):
+def wm_step(params, bufs, S, a, xi_n, dt, strapdown: bool = False):
     """One imagined control step: state, action and normalized sim context -> next state."""
-    y = mlp_apply(params["net"], rn_apply(bufs["in_norm"], wm_inputs(S, a, xi_n)), WM_ACT)
-    return wm_integrate(S, y * rn_std(bufs["out_norm"], 1e-4) + bufs["out_norm"]["mean"], dt)
+    y = mlp_apply(params["net"], rn_apply(bufs["in_norm"], wm_inputs(S, a, xi_n, strapdown=strapdown)), WM_ACT)
+    return wm_integrate(S, y * rn_std(bufs["out_norm"], 1e-4) + bufs["out_norm"]["mean"], dt, strapdown=strapdown)
 
 
-def state_error(S_hat, S):
+def state_error(S_hat, S, strapdown: bool = False):
     """Prediction error in the true state's root frame (the world-model loss before normalization)."""
     p, R, v, w, q, qd = S
     ph, Rh, vh, wh, qh, qdh = S_hat
     Rt = tr3(R)
-    return jnp.concatenate((mv3(tr3(yaw_mat(R)), ph - p), so3_log(mm3(Rt, Rh)), mv3(Rt, vh - v), mv3(Rt, wh - w), qh - q, qdh - qd), -1)
+    Ht = Rt if strapdown else tr3(yaw_mat(R))
+    return jnp.concatenate((mv3(Ht, ph - p), so3_log(mm3(Rt, Rh)), mv3(Rt, vh - v), mv3(Rt, wh - w), qh - q, qdh - qd), -1)
 
 
 # ---------------------------------------------------------------- policy
@@ -255,10 +259,75 @@ def pi_apply(params, bufs, obs_hist, goal, ref, z=None):
     return a + (goal[..., off : off + J] - q0) / alpha
 
 
+def pi_apply_with_last_h(params, bufs, obs_hist, goal, ref, z=None):
+    """Like pi_apply, also returning the decoder's last hidden activation h_last for PSSVF weight-space exploration."""
+    off, q0, alpha = ref
+    o = rn_apply(bufs["obs_norm"], obs_hist).reshape(obs_hist.shape[:-2] + (-1,))
+    if z is None:
+        z = pi_encode(params, bufs, goal)
+    x = jnp.concatenate((z, o), -1)
+    dec = params["dec"]
+    h_last = mlp_apply(dec[:-1], x, PI_ACT)
+    layer = dec[-1]
+    w, nb = layer["w"], layer["b"].shape[0]
+    hp = jnp.pad(h_last, [(0, 0)] * (h_last.ndim - 1) + [(0, w.shape[0] - h_last.shape[-1])]) if w.shape[0] > h_last.shape[-1] else h_last
+    a = jnp.dot(hp.astype(BF16), w.astype(BF16), preferred_element_type=MM_OUT)
+    if w.shape[1] > nb:
+        a = a[..., :nb]
+    a = a.astype(jnp.float32) + layer["b"]
+    J = a.shape[-1]
+    return a + (goal[..., off : off + J] - q0) / alpha, h_last
+
+
+# ---------------------------------------------------------------- HL-Gauss distributional helpers (ref XOmnia cefb34a)
+def hl_gauss_edges(v_min: float, v_max: float, num_atoms: int = 51):
+    return jnp.linspace(jnp.float32(v_min), jnp.float32(v_max), int(num_atoms) + 1, dtype=jnp.float32)
+
+
+def hl_gauss_support(v_min: float, v_max: float, num_atoms: int = 51):
+    edges = hl_gauss_edges(v_min, v_max, num_atoms)
+    return jnp.float32(0.5) * (edges[:-1] + edges[1:])
+
+
+def hl_gauss_targets(scalar_targets, v_min: float, v_max: float, num_atoms: int = 51, sigma_ratio: float = 0.75):
+    k = int(num_atoms)
+    v0, v1 = jnp.float32(v_min), jnp.float32(v_max)
+    sigma = jnp.float32(sigma_ratio) * (v1 - v0) / jnp.float32(k)
+    edges = hl_gauss_edges(v_min, v_max, k)
+    y = jnp.clip(jnp.asarray(scalar_targets, dtype=jnp.float32), v0, v1)
+    inv_s_sqrt2 = jnp.float32(1.0) / (jnp.sqrt(jnp.float32(2.0)) * sigma)
+    cdf = jax.scipy.special.erf((edges - y[..., None]) * inv_s_sqrt2)
+    z = jnp.maximum(cdf[..., -1] - cdf[..., 0], jnp.float32(1e-12))
+    probs = jnp.maximum((cdf[..., 1:] - cdf[..., :-1]) / z[..., None], jnp.float32(0.0))
+    return probs / jnp.maximum(jnp.sum(probs, axis=-1, keepdims=True), jnp.float32(1e-12))
+
+
+def hlg_logits_to_v(logits, v_min: float, v_max: float, num_atoms: int | None = None):
+    k = int(logits.shape[-1]) if num_atoms is None else int(num_atoms)
+    centers = hl_gauss_support(v_min, v_max, k)
+    probs = jax.nn.softmax(logits.astype(jnp.float32), axis=-1)
+    return jnp.sum(probs * centers, axis=-1)
+
+
+def hlg_prior_last_layer(w, b, target_v: float, v_min: float, v_max: float, num_atoms: int, sigma_ratio: float = 0.75):
+    p0 = hl_gauss_targets(jnp.float32(target_v), v_min=v_min, v_max=v_max, num_atoms=num_atoms, sigma_ratio=sigma_ratio)
+    b0 = jnp.log(p0 + jnp.float32(1e-6))
+    b0 = (b0 - jnp.mean(b0)).astype(b.dtype)
+    return jnp.zeros_like(w), b0
+
+
 # ---------------------------------------------------------------- critic
-def critic_init(key, in_dim: int, norm: str = "none"):
-    return {"net": mlp_init(key, [in_dim, 256, 128, 1], norm=norm)}, {"norm": rn_init(in_dim)}
+def critic_init(key, in_dim: int, norm: str = "none", hidden=(256, 128), out_dim: int = 1,
+                hlg_zero_init: bool = False, hlg_v_min: float = -10.0, hlg_v_max: float = 10.0, hlg_sigma: float = 0.75):  # fmt: skip
+    layers = mlp_init(key, [in_dim, *hidden, out_dim], norm=norm)
+    if out_dim > 1 and hlg_zero_init:
+        w0, b0 = hlg_prior_last_layer(layers[-1]["w"], layers[-1]["b"], 0.0, hlg_v_min, hlg_v_max, out_dim, hlg_sigma)
+        layers[-1]["w"], layers[-1]["b"] = w0, b0
+    return {"net": layers}, {"norm": rn_init(in_dim)}
 
 
-def critic_apply(params, bufs, x):
-    return mlp_apply(params["net"], rn_apply(bufs["norm"], x), CRITIC_ACT)[..., 0]
+def critic_apply(params, bufs, x, hlg_v_lim: float | None = None):
+    y = mlp_apply(params["net"], rn_apply(bufs["norm"], x), CRITIC_ACT)
+    if hlg_v_lim is not None:
+        return hlg_logits_to_v(y, -hlg_v_lim, hlg_v_lim)
+    return y[..., 0]

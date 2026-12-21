@@ -364,7 +364,7 @@ def step_consts(out_std, out_mean, default_q, obs_mean, obs_std, in_mean, in_std
     return sg(jnp.concatenate((out_std, out_mean, jnp.asarray(default_q, F32), obs_mean, obs_std, in_mean[:nf], in_std[:nf])).astype(F32))
 
 
-def step_glue_jax(X, y, a, rr, nz, dq0, C):
+def step_glue_jax(X, y, a, rr, nz, dq0, C, strapdown: bool = False):
     """The block in JAX, from the reference functions: (X1, O, FT) with
     S1 = nets.wm_integrate(S, y * std + mean, dt), O = normalized(mdp.obs(S1, a, rr) + nz), FT = normalized(invariant_features(S1))."""
     from . import nets
@@ -373,65 +373,65 @@ def step_glue_jax(X, y, a, rr, nz, dq0, C):
     NF = 13 + 2 * J
     o = [0, NY, 2 * NY, 2 * NY + J, 2 * NY + J + NO, 2 * NY + J + 2 * NO, 2 * NY + J + 2 * NO + NF, 2 * NY + J + 2 * NO + 2 * NF]
     ostd, omean, dq, bmean, bstd, imean, istd = (C[o[i] : o[i + 1]] for i in range(7))
-    S1 = nets.wm_integrate(unpack_state(X), y * ostd + omean, CONTROL_DT)
+    S1 = nets.wm_integrate(unpack_state(X), y * ostd + omean, CONTROL_DT, strapdown=strapdown)
     p, R, v, w, q, qd = S1
     Rt = tr3(R)
     ob = jnp.concatenate((q - dq - dq0, qd, mv3(Rt, w), -R[..., 2, :], a, mat_to_6d(mm3(Rt, rr.reshape(R.shape)))), -1) + nz
-    return pack_state(S1), (ob - bmean) / bstd, (invariant_features(S1) - imean) / istd
+    return pack_state(S1), (ob - bmean) / bstd, (invariant_features(S1, strapdown=strapdown) - imean) / istd
 
 
-@jax.custom_vjp
-def _step_glue_ffi(X, y, a, rr, nz, dq0, C):
-    return ffk.step_fwd(X, y, a, rr, nz, dq0, C)
+@partial(jax.custom_vjp, nondiff_argnums=(7,))
+def _step_glue_ffi(X, y, a, rr, nz, dq0, C, strapdown: bool = False):
+    return ffk.step_fwd(X, y, a, rr, nz, dq0, C, strapdown=strapdown)
 
 
-def _sgf_fwd(X, y, a, rr, nz, dq0, C):
-    return ffk.step_fwd(X, y, a, rr, nz, dq0, C), (X, y, rr, nz, dq0, C)
+def _sgf_fwd(X, y, a, rr, nz, dq0, C, strapdown: bool = False):
+    return ffk.step_fwd(X, y, a, rr, nz, dq0, C, strapdown=strapdown), (X, y, rr, nz, dq0, C)
 
 
-def _sgf_bwd(res, g):
+def _sgf_bwd(strapdown, res, g):
     X, y, rr, nz, dq0, C = res
-    dX, dy, da = ffk.step_bwd(X, y, rr, C, g[0], g[1], g[2])
+    dX, dy, da = ffk.step_bwd(X, y, rr, C, g[0], g[1], g[2], strapdown=strapdown)
     return dX, dy, da, jnp.zeros_like(rr), jnp.zeros_like(nz), jnp.zeros_like(dq0), jnp.zeros_like(C)  # no gradient is asked for these
 
 
 _step_glue_ffi.defvjp(_sgf_fwd, _sgf_bwd)
 
 
-def step_glue(X, y, a, rr, nz, dq0, C):
+def step_glue(X, y, a, rr, nz, dq0, C, strapdown: bool = False):
     """The state glue of one imagined step: the own kernel pair when the library takes the layout, else the JAX form."""
     if ffk.can_step(X, a) and not opt("stepjax"):
-        return _step_glue_ffi(X, y, a, sg(rr), sg(nz), sg(dq0), sg(C))
-    return step_glue_jax(X, y, a, rr, nz, dq0, C)
+        return _step_glue_ffi(X, y, a, sg(rr), sg(nz), sg(dq0), sg(C), bool(strapdown))
+    return step_glue_jax(X, y, a, rr, nz, dq0, C, strapdown=strapdown)
 
 
-@jax.custom_vjp
-def _step_glue_wm_ffi(X, y, C):
-    return ffk.step_wm_fwd(X, y, C)
+@partial(jax.custom_vjp, nondiff_argnums=(3,))
+def _step_glue_wm_ffi(X, y, C, strapdown: bool = False):
+    return ffk.step_wm_fwd(X, y, C, strapdown=strapdown)
 
 
-def _sgwm_fwd(X, y, C):
-    return ffk.step_wm_fwd(X, y, C), (X, y, C)
+def _sgwm_fwd(X, y, C, strapdown: bool = False):
+    return ffk.step_wm_fwd(X, y, C, strapdown=strapdown), (X, y, C)
 
 
-def _sgwm_bwd(res, g):
+def _sgwm_bwd(strapdown, res, g):
     X, y, C = res
-    dX, dy = ffk.step_wm_bwd(X, y, C, g[0], g[1])
+    dX, dy = ffk.step_wm_bwd(X, y, C, g[0], g[1], strapdown=strapdown)
     return dX, dy, jnp.zeros_like(C)
 
 
 _step_glue_wm_ffi.defvjp(_sgwm_fwd, _sgwm_bwd)
 
 
-def step_glue_wm(X, y, C):
+def step_glue_wm(X, y, C, strapdown: bool = False):
     """Lightweight world-model step glue (X1, FT only; zero O/RR/NZ/DQ0/A)."""
     if ffk.available() and X.ndim == 2 and X.shape[-1] == ffk.STEP_X and X.dtype == jnp.float32 and not opt("stepjax") and os.environ.get("XMIMIC_STEP_WM", "1") != "0":
-        return _step_glue_wm_ffi(X, y, sg(C))
+        return _step_glue_wm_ffi(X, y, sg(C), bool(strapdown))
     B = X.shape[0]
     rr = jnp.broadcast_to(jnp.eye(3, dtype=F32).reshape(9), (B, 9))
     nz = jnp.zeros((B, ffk.STEP_O), F32)
     dq0 = jnp.zeros((B, ffk.STEP_J), F32)
-    X1, _, ft = step_glue(X, y, dq0, rr, nz, dq0, C)
+    X1, _, ft = step_glue(X, y, dq0, rr, nz, dq0, C, strapdown=strapdown)
     return X1, ft
 
 
@@ -494,7 +494,7 @@ def newton_schulz_sym(G, steps: int = 5, eps: float = 1e-7, polar: int = 0):
     return jnp.concatenate((jnp.concatenate((oa, ob), -1), jnp.concatenate((ob, oa), -1)), -2)
 
 
-def optim_step(params, grads, state, mask, lr, betas=(0.9, 0.999), eps: float = 1e-8, momentum: float = 0.95, ok=None, unit: int = 0, ns_steps: int = 5, ns_polar: int = 0, normuon: bool = False, sym_block: bool = False):
+def optim_step(params, grads, state, mask, lr, betas=(0.9, 0.999), eps: float = 1e-8, momentum: float = 0.95, ok=None, unit: int = 0, ns_steps: int = 5, ns_polar: int = 0, normuon: bool = False, sym_block: bool = False, wd: float = 0.0):
     """optim.step with the Muon matrices of equal shape orthogonalized together (bf16: a batched GEMM may accumulate in
     another order, and the bf16 Newton-Schulz iteration turns that into 1-ulp bf16 differences of the update)."""
     b1, b2 = betas
@@ -512,7 +512,8 @@ def optim_step(params, grads, state, mask, lr, betas=(0.9, 0.999), eps: float = 
             continue
         mm_ = b1 * s["m"] + (1 - b1) * g
         vv = b2 * s["v"] + (1 - b2) * g * g
-        new_p[i] = p - (lr / bc1) * mm_ / (jnp.sqrt(vv) / jnp.sqrt(bc2) + eps)
+        p_dec = p * (1.0 - lr * wd) if (wd > 0.0 and p.ndim == 2) else p
+        new_p[i] = p_dec - (lr / bc1) * mm_ / (jnp.sqrt(vv) / jnp.sqrt(bc2) + eps)
         new_s[i] = {"m": mm_, "v": vv}
     for shape, idx in groups.items():
         bufs = [momentum * flat_s[i]["buf"] + (1 - momentum) * flat_g[i] for i in idx]
@@ -522,7 +523,8 @@ def optim_step(params, grads, state, mask, lr, betas=(0.9, 0.999), eps: float = 
         ratio = 0.2 * max(shape[0], shape[1]) ** 0.5
         for k, i in enumerate(idx):
             uk = _normuon(upd[k]) if normuon else upd[k]
-            new_p[i] = flat_p[i] - lr * ratio * uk
+            p_dec = flat_p[i] * (1.0 - lr * wd) if wd > 0.0 else flat_p[i]
+            new_p[i] = p_dec - lr * ratio * uk
             if unit:  # TRACK NN: back to the start norm of torch's default init, sqrt(out / 3)
                 new_p[i] = new_p[i] * ((shape[1] / 3.0) ** 0.5 / jnp.linalg.norm(new_p[i]))
             new_s[i] = {"buf": bufs[k]}

@@ -71,6 +71,10 @@ def _load():
             jax.ffi.register_ffi_target("xm_step_bwd", jax.ffi.pycapsule(lib.XmStepBwd), platform="CUDA")
             jax.ffi.register_ffi_target("xm_step_wm_fwd", jax.ffi.pycapsule(lib.XmStepWmFwd), platform="CUDA")
             jax.ffi.register_ffi_target("xm_step_wm_bwd", jax.ffi.pycapsule(lib.XmStepWmBwd), platform="CUDA")
+            jax.ffi.register_ffi_target("xm_step_sd_fwd", jax.ffi.pycapsule(lib.XmStepSdFwd), platform="CUDA")
+            jax.ffi.register_ffi_target("xm_step_sd_bwd", jax.ffi.pycapsule(lib.XmStepSdBwd), platform="CUDA")
+            jax.ffi.register_ffi_target("xm_step_wm_sd_fwd", jax.ffi.pycapsule(lib.XmStepWmSdFwd), platform="CUDA")
+            jax.ffi.register_ffi_target("xm_step_wm_sd_bwd", jax.ffi.pycapsule(lib.XmStepWmSdBwd), platform="CUDA")
             jax.ffi.register_ffi_target("xm_rms_silu_fwd", jax.ffi.pycapsule(lib.XmRmsSiluFwd), platform="CUDA")
             jax.ffi.register_ffi_target("xm_rms_silu_bwd", jax.ffi.pycapsule(lib.XmRmsSiluBwd), platform="CUDA")
             jax.ffi.register_ffi_target("xm_rms_silu_bwdg", jax.ffi.pycapsule(lib.XmRmsSiluBwdG), platform="CUDA")
@@ -81,6 +85,10 @@ def _load():
             _register_cmd_buffer("xm_step_bwd", ctypes.cast(lib.XmStepBwd, ctypes.c_void_p).value)
             _register_cmd_buffer("xm_step_wm_fwd", ctypes.cast(lib.XmStepWmFwd, ctypes.c_void_p).value)
             _register_cmd_buffer("xm_step_wm_bwd", ctypes.cast(lib.XmStepWmBwd, ctypes.c_void_p).value)
+            _register_cmd_buffer("xm_step_sd_fwd", ctypes.cast(lib.XmStepSdFwd, ctypes.c_void_p).value)
+            _register_cmd_buffer("xm_step_sd_bwd", ctypes.cast(lib.XmStepSdBwd, ctypes.c_void_p).value)
+            _register_cmd_buffer("xm_step_wm_sd_fwd", ctypes.cast(lib.XmStepWmSdFwd, ctypes.c_void_p).value)
+            _register_cmd_buffer("xm_step_wm_sd_bwd", ctypes.cast(lib.XmStepWmSdBwd, ctypes.c_void_p).value)
             _register_cmd_buffer("xm_rms_silu_fwd", ctypes.cast(lib.XmRmsSiluFwd, ctypes.c_void_p).value)
             _register_cmd_buffer("xm_rms_silu_bwd", ctypes.cast(lib.XmRmsSiluBwd, ctypes.c_void_p).value)
             _register_cmd_buffer("xm_rms_silu_bwdg", ctypes.cast(lib.XmRmsSiluBwdG, ctypes.c_void_p).value)
@@ -191,31 +199,31 @@ def can_step(X, a) -> bool:
     return available() and X.ndim == 2 and X.shape[-1] == STEP_X and a.shape[-1] == STEP_J and X.dtype == jnp.float32
 
 
-def step_fwd(X, y, a, rr, nz, dq0, C):
-    """(X1 (B,76), O (B,99), FT (B,71)) of native/xmk.cpp xm_step_fwd (see tools/gen_step_kernel.py for the block)."""
+def step_fwd(X, y, a, rr, nz, dq0, C, strapdown: bool = False):
+    """(X1 (B,76), O (B,99), FT (B,71)) of native/xmk.cpp xm_step[_sd]_fwd (see tools/gen_step_kernel.py for the block)."""
     B = X.shape[0]
     f32 = jnp.float32
     out = (jax.ShapeDtypeStruct((B, STEP_X), f32), jax.ShapeDtypeStruct((B, STEP_O), f32), jax.ShapeDtypeStruct((B, STEP_F), f32))
-    return jax.ffi.ffi_call("xm_step_fwd", out)(X, y, a, rr, nz, dq0, C)
+    return jax.ffi.ffi_call("xm_step_sd_fwd" if strapdown else "xm_step_fwd", out)(X, y, a, rr, nz, dq0, C)
 
 
-def step_bwd(X, y, rr, C, gX1, gO, gFT):
+def step_bwd(X, y, rr, C, gX1, gO, gFT, strapdown: bool = False):
     """(dX (B,76), dy (B,70), da (B,29)): the reverse sweep of step_fwd for the cotangents of its three outputs."""
     B = X.shape[0]
     f32 = jnp.float32
     out = (jax.ShapeDtypeStruct((B, STEP_X), f32), jax.ShapeDtypeStruct((B, STEP_Y), f32), jax.ShapeDtypeStruct((B, STEP_J), f32))
-    return jax.ffi.ffi_call("xm_step_bwd", out)(X, y, rr, C, gX1, gO, gFT)
+    return jax.ffi.ffi_call("xm_step_sd_bwd" if strapdown else "xm_step_bwd", out)(X, y, rr, C, gX1, gO, gFT)
 
 
-def step_wm_fwd(X, y, C):
+def step_wm_fwd(X, y, C, strapdown: bool = False):
     """(X1 (B,76), FT (B,71)) of lightweight WM-only step kernel (zero O/RR/NZ/DQ0/A)."""
     B, f32 = X.shape[0], jnp.float32
     out = (jax.ShapeDtypeStruct((B, STEP_X), f32), jax.ShapeDtypeStruct((B, STEP_F), f32))
-    return jax.ffi.ffi_call("xm_step_wm_fwd", out)(X, y, C)
+    return jax.ffi.ffi_call("xm_step_wm_sd_fwd" if strapdown else "xm_step_wm_fwd", out)(X, y, C)
 
 
-def step_wm_bwd(X, y, C, gX1, gFT):
+def step_wm_bwd(X, y, C, gX1, gFT, strapdown: bool = False):
     """(dX (B,76), dy (B,70)) of lightweight WM-only step kernel."""
     B, f32 = X.shape[0], jnp.float32
     out = (jax.ShapeDtypeStruct((B, STEP_X), f32), jax.ShapeDtypeStruct((B, STEP_Y), f32))
-    return jax.ffi.ffi_call("xm_step_wm_bwd", out)(X, y, C, gX1, gFT)
+    return jax.ffi.ffi_call("xm_step_wm_sd_bwd" if strapdown else "xm_step_wm_bwd", out)(X, y, C, gX1, gFT)
