@@ -1,0 +1,14 @@
+iteration,train_wall_h,norm_return,norm_return_framew,n_failed,failed
+100,0.000347,0.328390,0.348658,31.5,dance1_subject1|dance1_subject2|dance1_subject3|dance2_subject1|dance2_subject2|dance2_subject3|dance2_subject4|dance2_subject5|fallAndGetUp1_subject1|fallAndGetUp1_subject4|fallAndGetUp1_subject5|fallAndGetUp2_subject2|fallAndGetUp2_subject3|fallAndGetUp3_subject1|fight1_subject2|fight1_subject3|fight1_subject5|fightAndSports1_subject1|fightAndSports1_subject4|jumps1_subject1|jumps1_subject2|jumps1_subject5|run1_subject2|run1_subject5|run2_subject1|run2_subject4|sprint1_subject2|sprint1_subject4|walk1_subject5|walk2_subject1|walk2_subject3|walk2_subject4|walk3_subject1|walk3_subject2|walk3_subject3|walk3_subject4|walk3_subject5
+200,0.000584,0.595609,0.623399,14.25,dance1_subject1|dance2_subject1|dance2_subject4|fallAndGetUp1_subject1|fallAndGetUp1_subject4|fallAndGetUp1_subject5|fallAndGetUp2_subject2|fallAndGetUp2_subject3|fallAndGetUp3_subject1|fight1_subject2|fight1_subject3|fightAndSports1_subject1|jumps1_subject2|walk2_subject3|walk3_subject3|walk3_subject4
+300,0.000814,0.735934,0.743919,4.25,dance1_subject1|dance2_subject4|fallAndGetUp2_subject3|fightAndSports1_subject1|jumps1_subject2
+400,0.001044,0.775344,0.780140,3.0,dance1_subject1|dance2_subject4|fallAndGetUp1_subject5
+500,0.001272,0.804223,0.806103,0.75,dance2_subject4
+600,0.001498,0.825944,0.827988,0.0,
+700,0.001723,0.834726,0.836434,0.25,walk2_subject3
+800,0.001947,0.842270,0.844048,0.0,
+900,0.002171,0.847850,0.849258,0.0,
+1000,0.002398,0.852736,0.854084,0.0,
+1100,0.002622,0.856359,0.857689,0.0,
+1200,0.002846,0.859255,0.860390,0.0,
+1300,0.003069,0.861368,0.862562,0.0,

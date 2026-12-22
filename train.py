@@ -73,9 +73,10 @@ def xla_description():
 
 # Named presets (--form NAME): sets the layout, environment variables, and CLI flags for a measured configuration.
 # Any explicit CLI flag overrides the preset (whether placed before or after --form), and already-set env vars are kept.
-# best1..best4 = fastest configurations on 1 to 4 GPUs (NablaEngine physics, custom FFI kernels + bf16 ELU + SoA imagination,
-# mirror-tied policy & world model with block-diagonal Polar-5 NorMuon, and multi-GPU layouts). mach1 / mach4 = machinery-only
-# presets keeping the v1 algorithm on MuJoCo Warp. sim2real1 / sim2real4 = opt-in hardware-ready presets (0% overhead on best*).
+# best1..best4 = fastest v4 configurations on 1 to 4 GPUs (NablaEngine physics, custom FFI kernels + bf16 ELU/hn + vec8 + SoA
+# imagination, mirror-tied policy/WM/critic with HL-Gauss 32-atom rms critic + Polar-3 NorMuon, SO(3) strapdown WM, cosine LR
+# with decay fix and annealing EMA, AOT/cross-node compile cache, and multi-GPU layouts). mach1 / mach4 = machinery-only presets
+# keeping the v1 algorithm on MuJoCo Warp. sim2real1 / sim2real4 = opt-in hardware-ready presets (0% overhead on best*).
 # Multi-GPU forms require CUDA MPS (started automatically by run_best.sh).
 _RECIPE = ("--physics nabla --probe_physics nabla --nabla_hull 1 --nabla_defer 0 --enc_hidden 1024,512,256 --wm_norm rms "
            "--wm_lr_mult 2 --critic_lr_mult 2 --pi_sym 1 --lr_decay_ret 0 --lr_decay_by 700 --lr_decay_len 200 "
@@ -90,28 +91,37 @@ _V3 = ("--wm_sym 1 --wm_mirror 0 --wm_window 8 --wm_step_gamma 0.96 --wm_lr_mult
 _LEARN = "XMIMIC_FAST_OPTS=ffistep,stacksum,cbsplit4,goaltab,ffiwm XMIMIC_XLA_DESC=auto"
 _LEARN_V3 = ("XMIMIC_FAST_OPTS=ffistep,stacksum,cbsplit4,goaltab,ffiwm,ffiwmfit,elubf16 "
              "XMK_FMAD=1 XMK_FASTMATH=1 XMIMIC_STEP_WM=1 XMIMIC_SKIP_PI_SORT=1 XMIMIC_IMAG_SOA=1 XMIMIC_SC_STAY=1 XMIMIC_XLA_DESC=auto")
+_LEARN_V4 = ("XMIMIC_FAST_OPTS=ffistep,stacksum,cbsplit4,goaltab,ffiwm,ffiwmfit,elubf16,hnbf16 "
+             "XMK_FMAD=1 XMK_FASTMATH=1 XMK_VEC8=2 XMIMIC_STEP_WM=1 XMIMIC_SKIP_PI_SORT=1 "
+             "XMIMIC_IMAG_SOA=1 XMIMIC_SC_STAY=1 XMIMIC_GCLIP_MODE=rms XMIMIC_UNIFY_PAIR_GRADS=1 "
+             "XMIMIC_AOT_CACHE=1 XMIMIC_CROSS_NODE_CACHE=1 XMIMIC_COMPILE_WORKERS=2 "
+             "XMIMIC_COMPILE_LPT=1 XMIMIC_LLVM_PAR=0 XMIMIC_PERSIST_AUTOTUNE=1 XMIMIC_XLA_DESC=auto")
+_V4 = ("--lr_decay_fix 1 --pi_lr_cos 1 --pi_wd 1e-4 --wm_strapdown 1 "
+       "--critic_sym 1 --critic_hlg 1 --critic_hlg_atoms 32 --critic_hlg_zero_init 1 "
+       "--critic_vclip_sym 1 --critic_norm rms --critic_hidden 512,256 --critic_muon 1 --critic_normuon 1 "
+       "--nabla_iters 30 --ns_steps 3 --pi_ema 0.92 --pi_ema_end 0.992 --pi_ema_ramp 550")
 _COLLECT = "XMIMIC_RN_FUSE=1 XMIMIC_TAIL_LEAN=1 XMIMIC_KIN_SOA=1 XMIMIC_BIN_SAMPLER=icdf"
 _LAY = "XMIMIC_DISPATCH_THREADS=1 XMIMIC_PACK_MSGS=1 XMIMIC_STATS_RIDE=1 XMIMIC_FLAT_CONSTS=1 XMIMIC_ACTOR_HOLD=3 XMIMIC_STATS_HOST=1"
 _MJW = "--probe_physics nabla --phys_call thin --phys_fuse 3 --phys_dense 0 --phys_cull 1"
 FORMS = {
-    "best1": ("1GPU", "XMIMIC_LOG_BG=1 XMIMIC_LEAN_SIM=1 " + _COLLECT + " " + _LEARN_V3,
-              _RECIPE + " " + _HOLD4 + " " + _V3
+    "best1": ("1GPU", "XMIMIC_LOG_BG=1 XMIMIC_LEAN_SIM=1 " + _COLLECT + " " + _LEARN_V4,
+              _RECIPE + " " + _HOLD4 + " " + _V3 + " " + _V4
               + " --utd 0.35 --hard_follow 1.0 --wm_batches 4 --wm_batch 1024 --pi_batch 1024 "
-              + "--lr_decay_by 380 --lr_decay_len 150"),
+              + "--lr_decay_by 450 --lr_decay_len 350 --pi_lr_end 0.5"),
     "best4": ("AWLL", _LAY + " XMIMIC_PAIR=1 XMIMIC_PAIR_SERIAL=1 XMIMIC_CRIT_DEV=2,3 XMIMIC_ARENA_MB=2048 XMIMIC_TOUCH=1 "
               "XMIMIC_TOUCH_WM=1 XMIMIC_ROWS_BG=1 XMIMIC_LOG_BG=3 XMIMIC_LEAN_SIM=1 XMIMIC_PERSIST=1 XMIMIC_PAIR_AHEAD=1 "
-              "XMIMIC_PAIR_LWP=1 XMIMIC_SYM_AT=grad XMIMIC_PACK_CARRY_W=1 XMIMIC_CRIT_FEAT_W=1 " + _COLLECT + " " + _LEARN_V3,
-              _RECIPE + " --prober_gpu 0 " + _HOLD4 + " " + _V3
-              + " --utd 0.30 --wm_batches 5 --wm_batch 1536 --pi_batch 1536 --critic_muon 1 "
-              + "--lr_decay_by 350 --lr_decay_len 140"),
+              "XMIMIC_PAIR_LWP=1 XMIMIC_SYM_AT=grad XMIMIC_PACK_CARRY_W=1 XMIMIC_CRIT_FEAT_W=1 " + _COLLECT + " " + _LEARN_V4,
+              _RECIPE + " --prober_gpu 0 " + _HOLD4 + " " + _V3 + " " + _V4
+              + " --utd 0.30 --wm_batches 5 --wm_batch 1536 --pi_batch 1536 "
+              + "--lr_decay_by 400 --lr_decay_len 300 --pi_lr_end 1.0"),
     "best2": ("AL", "XMIMIC_AL_WM_TAIL=1 XMIMIC_FLAT_CONSTS=1 XMIMIC_ACTOR_HOLD=3 XMIMIC_LOG_BG=1 XMIMIC_LEAN_SIM=1 XMIMIC_SYM_AT=grad "
-              + _COLLECT + " " + _LEARN_V3,
-              _RECIPE + " --prober_gpu 0 " + _HOLD4 + " " + _V3
-              + " --utd 0.25 --wm_batches 5 --wm_batch 1536 --pi_batch 1536 --lr_decay_by 380 --lr_decay_len 150"),
+              + _COLLECT + " " + _LEARN_V4,
+              _RECIPE + " --prober_gpu 0 " + _HOLD4 + " " + _V3 + " " + _V4
+              + " --utd 0.25 --wm_batches 5 --wm_batch 1536 --pi_batch 1536 --lr_decay_by 400 --lr_decay_len 300 --pi_lr_end 0.8"),
     "best3": ("AWL", _LAY + " XMIMIC_LOG_BG=1 XMIMIC_LEAN_SIM=1 XMIMIC_SYM_AT=grad XMIMIC_CRIT_DEV=0 XMIMIC_CRIT_FEAT_W=1 "
-              + _COLLECT + " " + _LEARN_V3,
-              _RECIPE + " --prober_gpu 0 " + _HOLD4 + " " + _V3
-              + " --utd 0.25 --wm_batches 5 --wm_batch 1536 --pi_batch 1536 --lr_decay_by 380 --lr_decay_len 150"),
+              + _COLLECT + " " + _LEARN_V4,
+              _RECIPE + " --prober_gpu 0 " + _HOLD4 + " " + _V3 + " " + _V4
+              + " --utd 0.25 --wm_batches 5 --wm_batch 1536 --pi_batch 1536 --lr_decay_by 400 --lr_decay_len 300 --pi_lr_end 0.8"),
     "mach1": ("1GPU", _LEARN, _MJW),
     "mach4": ("AWLP", _LAY + " XMIMIC_PROBER_PROC=1 XMIMIC_LOG_BG=1 " + _LEARN, _MJW),
 }

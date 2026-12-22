@@ -7,6 +7,12 @@ Each file has one row per evaluated checkpoint (every 100 iterations): the itera
 (`train_wall_h`, compilation excluded), the normalized evaluation return and the number of failed clips (both averaged
 over 4 replicas of all 40 clips), and the names of the clips that failed in any replica.
 
+- `xmimic_v4_*`: XMimic v4 runs (`--form best1`, `--form best4`) trained on NVIDIA H100 80 GB SXM GPUs and evaluated
+  in the untouched `v1` MuJoCo Warp evaluator (`--reps 4 --group 25`). `xmimic_v4_1gpu` (8 runs, seeds 10–17) and
+  `xmimic_v4_4gpu` (8 runs, seeds 10–17) measure time to target; `xmimic_v4_4gpu_long` (seed 10, 2.02 min, 15,002
+  iterations) and `xmimic_v4_1gpu_long` (seed 10, 2.30 min, 5,500 iterations), evaluated every 500 iterations, extend
+  the learning curves to `0.899` and `0.883` return with `0/40` failures.
+- `xmimic_v3_*`: XMimic v3 runs (`--form best1`, `--form best4`, 8 runs each, seeds 10–17) on NVIDIA H100 80 GB SXM GPUs.
 - `xmimic_v2_*`: XMimic v2 runs (`--form best1`..`best4`) trained on NVIDIA H100 80 GB SXM GPUs (NVLink) and evaluated on
   every saved checkpoint in the untouched `v1` MuJoCo Warp evaluator (`python -m xmimic.evaluate <run> --reps 4 --group 25`).
   `xmimic_v2_1gpu` (8 runs), `xmimic_v2_2gpu` (4 runs), `xmimic_v2_3gpu` (4 runs) and `xmimic_v2_4gpu` (8 runs, with

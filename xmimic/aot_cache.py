@@ -46,7 +46,6 @@ _TRANSIENT_NON_STRUCTURAL_CFG = frozenset({
     "iterations",
     "max_minutes",
     "ckpt_every",
-    "log_every",
     "clock_prime",
     "motion_dir",
 })

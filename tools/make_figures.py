@@ -36,11 +36,13 @@ TARGET, HELD, CKPT_EVERY = 0.82, 3, 100
 THEMES = {
     "light": dict(surface="#ffffff", ink="#1d1d1f", ink2="#48484e", muted="#8e8e93", grid="#e5e5ea", axis="#c7c7cc",
                   ring="#ffffff", gpus={1: "#0db3c1", 2: "#009aa8", 3: "#00818f", 4: "#006977"},
+                  v3_gpus={1: "#4ca3ad", 2: "#3b929d", 3: "#2d818c", 4: "#21717c"},
                   v2_gpus={1: "#65a8b0", 2: "#5498a1", 3: "#458892", 4: "#367a85"},
                   v1_gpus={1: "#9cb4b9", 2: "#8aa3a9", 3: "#799399", 4: "#6a848a"},
                   blinkmimic="#3d3d40", instanttrack="#c3c3c8"),
     "dark": dict(surface="#0d1117", ink="#f0f6fc", ink2="#c9d1d9", muted="#8b949e", grid="#21262d", axis="#30363d",
                  ring="#0d1117", gpus={1: "#0095a3", 2: "#00a6b5", 3: "#1ab8c7", 4: "#36c6d4"},
+                 v3_gpus={1: "#2a6f78", 2: "#38808a", 3: "#48929c", 4: "#59a4ae"},
                  v2_gpus={1: "#3b7882", 2: "#4b8993", 3: "#5b9aa4", 4: "#6baab4"},
                  v1_gpus={1: "#476168", 2: "#557077", 3: "#648087", 4: "#738f96"},
                  blinkmimic="#f1f1f6", instanttrack="#525256"),
@@ -51,6 +53,8 @@ GPUS = {
     "xmimic_v2_1gpu": 1, "xmimic_v2_2gpu": 2, "xmimic_v2_3gpu": 3, "xmimic_v2_4gpu": 4,
     "xmimic_v2_1gpu_long": 1, "xmimic_v2_4gpu_long": 4,
     "xmimic_v3_1gpu": 1, "xmimic_v3_4gpu": 4,
+    "xmimic_v4_1gpu": 1, "xmimic_v4_4gpu": 4,
+    "xmimic_v4_1gpu_long": 1, "xmimic_v4_4gpu_long": 4,
 }
 FONT = ["Helvetica Neue", "Helvetica", "Arial", "DejaVu Sans"]
 
@@ -61,13 +65,18 @@ MAIN_V2 = ["blinkmimic", "instanttrack", "xmimic_1gpu", "xmimic_awlp",
            "xmimic_v2_1gpu", "xmimic_v2_2gpu", "xmimic_v2_3gpu", "xmimic_v2_4gpu"]
 MAIN_V3 = ["blinkmimic", "instanttrack", "xmimic_1gpu", "xmimic_awlp",
            "xmimic_v2_1gpu", "xmimic_v2_4gpu", "xmimic_v3_1gpu", "xmimic_v3_4gpu"]
+MAIN_V4 = ["blinkmimic", "instanttrack", "xmimic_1gpu", "xmimic_awlp",
+           "xmimic_v2_4gpu", "xmimic_v3_1gpu", "xmimic_v3_4gpu", "xmimic_v4_1gpu", "xmimic_v4_4gpu"]
 ALL_V1 = ["blinkmimic", "instanttrack", "xmimic_1gpu", "xmimic_fp1", "xmimic_fp", "xmimic_al_mps", "xmimic_alp",
           "xmimic_awl_mps", "xmimic_awlp"]
 ALL_V2 = ALL_V1 + ["xmimic_v2_1gpu", "xmimic_v2_2gpu", "xmimic_v2_3gpu", "xmimic_v2_4gpu"]
 ALL_V3 = ALL_V2 + ["xmimic_v3_1gpu", "xmimic_v3_4gpu"]
+ALL_V4 = ALL_V3 + ["xmimic_v4_1gpu", "xmimic_v4_4gpu"]
 CURVE_V2 = ["blinkmimic", "instanttrack", "xmimic_1gpu", "xmimic_awlp", "xmimic_v2_1gpu_long", "xmimic_v2_4gpu_long"]
 CURVE_V3 = ["blinkmimic", "instanttrack", "xmimic_1gpu", "xmimic_awlp",
             "xmimic_v2_1gpu_long", "xmimic_v2_4gpu_long", "xmimic_v3_1gpu", "xmimic_v3_4gpu"]
+CURVE_V4 = ["blinkmimic", "instanttrack", "xmimic_1gpu", "xmimic_awlp",
+            "xmimic_v2_4gpu_long", "xmimic_v3_1gpu", "xmimic_v3_4gpu", "xmimic_v4_1gpu", "xmimic_v4_4gpu"]
 
 SHORT = {"blinkmimic": "BlinkMimic", "instanttrack": "InstantTrack v1.3", "xmimic_1gpu": "XMimic v1, 1 GPU",
          "xmimic_fp1": "v1, 1 GPU + probe process (FP1)", "xmimic_fp": "v1, 2 GPUs: trainer | prober (FP)",
@@ -79,7 +88,9 @@ SHORT = {"blinkmimic": "BlinkMimic", "instanttrack": "InstantTrack v1.3", "xmimi
          "xmimic_v2_3gpu": "v2, 3 GPUs: AWL + 7 WM fits (best3)",
          "xmimic_v2_4gpu": "v2, 4 GPUs: 2-learner pair AWLL (best4)",
          "xmimic_v3_1gpu": "v3, 1 GPU (best1)",
-         "xmimic_v3_4gpu": "v3, 4 GPUs: 2-learner pair AWLL (best4)"}
+         "xmimic_v3_4gpu": "v3, 4 GPUs: 2-learner pair AWLL (best4)",
+         "xmimic_v4_1gpu": "v4, 1 GPU (best1)",
+         "xmimic_v4_4gpu": "v4, 4 GPUs: 2-learner pair AWLL (best4)"}
 SHORT_V1 = {**SHORT, "xmimic_1gpu": "XMimic, 1 GPU", "xmimic_fp1": "1 GPU + probe process (FP1)",
             "xmimic_fp": "2 GPUs: trainer | prober (FP)", "xmimic_al_mps": "2 GPUs: actor | learner (AL)",
             "xmimic_alp": "3 GPUs: actor | learner | prober (ALP)",
@@ -92,7 +103,9 @@ MAIN_LABEL_V2 = {"blinkmimic": "BlinkMimic", "instanttrack": "InstantTrack v1.3"
                  "xmimic_v2_1gpu": "XMimic v2, 1 GPU", "xmimic_v2_2gpu": "XMimic v2, 2 GPUs",
                  "xmimic_v2_3gpu": "XMimic v2, 3 GPUs", "xmimic_v2_4gpu": "XMimic v2, 4 GPUs",
                  "xmimic_v2_1gpu_long": "XMimic v2, 1 GPU", "xmimic_v2_4gpu_long": "XMimic v2, 4 GPUs",
-                 "xmimic_v3_1gpu": "XMimic v3, 1 GPU", "xmimic_v3_4gpu": "XMimic v3, 4 GPUs"}
+                 "xmimic_v3_1gpu": "XMimic v3, 1 GPU", "xmimic_v3_4gpu": "XMimic v3, 4 GPUs",
+                 "xmimic_v4_1gpu": "XMimic v4, 1 GPU", "xmimic_v4_4gpu": "XMimic v4, 4 GPUs",
+                 "xmimic_v4_1gpu_long": "XMimic v4, 1 GPU", "xmimic_v4_4gpu_long": "XMimic v4, 4 GPUs"}
 
 
 # ---------------------------------------------------------------- data
@@ -103,12 +116,15 @@ def load_eval(path):
     return sorted(rows)
 
 
-def time_to_target(rows):
+def time_to_target(rows, allow_sparse=False):
     """(first, held) as (iteration, minutes) or None."""
     first = next(((it, m) for it, m, ret, _ in rows if ret >= TARGET), None)
     ok = {it: ret >= TARGET and nf == 0 for it, _, ret, nf in rows}
     held = next(((it, m) for it, m, _, _ in rows
                  if it % CKPT_EVERY == 0 and all(ok.get(it + j * CKPT_EVERY, False) for j in range(HELD))), None)  # fmt: skip
+    if held is None and allow_sparse:
+        held = next(((rows[i][0], rows[i][1]) for i in range(len(rows) - HELD + 1)
+                     if all(ok.get(rows[i + j][0], False) for j in range(HELD))), None)  # fmt: skip
     return first, held
 
 
@@ -127,7 +143,7 @@ def summarize(res):
     """Per method: per-run first / held minutes and iterations, means, it/s over the whole run, speedup vs BlinkMimic."""
     summ = {}
     for key, m in res.items():
-        tt = [time_to_target(r) for r in m["runs"]]
+        tt = [time_to_target(r, allow_sparse=key.endswith("_long")) for r in m["runs"]]
         assert all(f and h for f, h in tt), f"{key}: a run never reached the target"
         summ[key] = {
             "first": [f[1] for f, _ in tt], "held": [h[1] for _, h in tt],
@@ -149,9 +165,17 @@ def setup(theme):
     return THEMES[theme]
 
 
-def color_of(key, t, has_v2=False, has_v3=False):
+def color_of(key, t, has_v2=False, has_v3=False, has_v4=False):
     if key in ("blinkmimic", "instanttrack"):
         return t[key]
+    if has_v4:
+        if key.startswith("xmimic_v4_"):
+            return t["gpus"][GPUS[key]]
+        if key.startswith("xmimic_v3_"):
+            return t["v3_gpus"][GPUS[key]]
+        if key.startswith("xmimic_v2_"):
+            return t["v2_gpus"][GPUS[key]]
+        return t["v1_gpus"][GPUS[key]]
     if has_v3:
         if key.startswith("xmimic_v3_"):
             return t["gpus"][GPUS[key]]
@@ -206,7 +230,7 @@ def save(fig, name, theme, t, out_dir=FIGURES):
 
 
 # ---------------------------------------------------------------- figures
-def bars(res, summ, keys, labels, name, theme, title, subtitle, left_in=2.1, has_v2=False, has_v3=False, out_dir=FIGURES):
+def bars(res, summ, keys, labels, name, theme, title, subtitle, left_in=2.1, has_v2=False, has_v3=False, has_v4=False, out_dir=FIGURES):
     """Time to target (held x3): one row per method, bar = mean over runs, rings = individual runs, values in a column."""
     t = setup(theme)
     n = len(keys)
@@ -225,7 +249,7 @@ def bars(res, summ, keys, labels, name, theme, title, subtitle, left_in=2.1, has
     for i, k in enumerate(keys):
         s = summ[k]
         mean = float(np.mean(s["held"]))
-        rounded_bar(ax, i, mean, 0.52, color_of(k, t, has_v2=has_v2, has_v3=has_v3))
+        rounded_bar(ax, i, mean, 0.52, color_of(k, t, has_v2=has_v2, has_v3=has_v3, has_v4=has_v4))
         ax.scatter(s["held"], [i] * len(s["held"]), s=30, facecolor=t["surface"], edgecolors=t["ink"], linewidths=1.3, zorder=3)
         sp = s["speedup"]
         ax.text(x_mean, i, fmt_time(mean, has_v2=has_v2), transform=col, va="center", ha="left", color=t["ink"], fontsize=11,
@@ -242,7 +266,7 @@ def bars(res, summ, keys, labels, name, theme, title, subtitle, left_in=2.1, has
     save(fig, name, theme, t, out_dir=out_dir)
 
 
-def curves(res, keys, labels, name, theme, has_v2=False, has_v3=False, out_dir=FIGURES):
+def curves(res, keys, labels, name, theme, has_v2=False, has_v3=False, has_v4=False, out_dir=FIGURES):
     """Evaluation return (first 60 s & full 6 min) and failed clips (first 60 s): mean over runs, band = min..max."""
     t = setup(theme)
     fig, axes = plt.subplots(1, 3, figsize=(12.2, 4.2), facecolor=t["surface"])
@@ -251,16 +275,18 @@ def curves(res, keys, labels, name, theme, has_v2=False, has_v3=False, out_dir=F
     tmax = float(np.floor(min(long_ends))) if long_ends else float(np.floor(min(r[-1][1] for k in keys for r in res[k]["runs"])))
     grid_full = np.unique(np.concatenate([np.linspace(0, 1.0, 200), np.linspace(1.0, tmax, 400)]))
     grid_60s = np.linspace(0, 60.0, 240)
-    for k in keys:  # baselines first, XMimic v1, v2, v3 on top
-        col = color_of(k, t, has_v2=has_v2, has_v3=has_v3)
+    long_map = {"xmimic_v4_1gpu": "xmimic_v4_1gpu_long", "xmimic_v4_4gpu": "xmimic_v4_4gpu_long"}
+    for k in keys:  # baselines first, XMimic v1, v2, v3, v4 on top
+        col = color_of(k, t, has_v2=has_v2, has_v3=has_v3, has_v4=has_v4)
         runs = res[k]["runs"]
         t_end = min(r[-1][1] for r in runs)
         g_full = grid_full[grid_full <= t_end]
         g_60 = grid_60s[grid_60s <= t_end * 60.0]
 
-        def plot_panel(ax, g, scale_t, col_idx, lbl=None, lw=2.0, zo=3):
+        def plot_panel(ax, g, scale_t, col_idx, lbl=None, lw=2.0, zo=3, data_runs=None):
+            use_runs = runs if data_runs is None else data_runs
             c = []
-            for r in runs:
+            for r in use_runs:
                 tt = np.array([0.0] + [x[1] * scale_t for x in r])
                 vv = np.array([(40.0 if col_idx == 3 else 0.0)] + [x[col_idx] for x in r])
                 c.append(np.interp(g, tt, vv))
@@ -269,11 +295,23 @@ def curves(res, keys, labels, name, theme, has_v2=False, has_v3=False, out_dir=F
             ax.fill_between(g, lo, hi, color=col, alpha=0.14, lw=0, zorder=zo - 1)
             ax.plot(g, mean, color=col, lw=lw, solid_capstyle="round", solid_joinstyle="round", zorder=zo, label=lbl)
 
-        is_v3 = k.startswith("xmimic_v3_")
-        plot_panel(ax60, g_60, 60.0, 2, lbl=labels[k], lw=2.3 if is_v3 else 1.9, zo=4 if is_v3 else 3)
-        if not is_v3:
+        emph = k.startswith("xmimic_v4_") if has_v4 else k.startswith("xmimic_v3_")
+        lw = 2.3 if emph else 1.9
+        zo = 4 if emph else 3
+        plot_panel(ax60, g_60, 60.0, 2, lbl=labels[k], lw=lw, zo=zo)
+        if not k.startswith(("xmimic_v3_", "xmimic_v4_")):
             plot_panel(axr, g_full, 1.0, 2, lw=1.9, zo=3)
-        plot_panel(axf, g_60, 60.0, 3, lw=2.3 if is_v3 else 1.9, zo=4 if is_v3 else 3)
+        elif k in long_map and long_map[k] in res:
+            lruns = res[long_map[k]]["runs"]
+            stitched = []
+            for idx, lr in enumerate(lruns):
+                t_cut = lr[0][1]
+                head = [x for x in runs[idx % len(runs)] if x[1] < t_cut]
+                stitched.append(head + lr)
+            l_end = min(r[-1][1] for r in stitched)
+            g_l = grid_full[grid_full <= l_end]
+            plot_panel(axr, g_l, 1.0, 2, lw=lw, zo=zo, data_runs=stitched)
+        plot_panel(axf, g_60, 60.0, 3, lw=lw, zo=zo)
 
     for ax in axes:
         style_axes(ax, t, grid_axis="both")
@@ -302,24 +340,26 @@ def curves(res, keys, labels, name, theme, has_v2=False, has_v3=False, out_dir=F
     handles, labs = ax60.get_legend_handles_labels()
     want = [labels[k] for k in keys]
     hl = sorted(zip(handles, labs), key=lambda x: want.index(x[1]))
-    ncols = 4 if len(hl) > 6 else len(hl)
+    ncols = 5 if len(hl) > 8 else (4 if len(hl) > 6 else len(hl))
     fig.legend([h for h, _ in hl], [lb for _, lb in hl], loc="lower center", ncol=ncols, frameon=False, fontsize=9.3,
                labelcolor=t["ink"], bbox_to_anchor=(0.5, 0.0), columnspacing=1.5, handlelength=1.6)
     fig.text(0.008, 0.962, "Learning curves on H100", ha="left", va="center", color=t["ink"], fontsize=13.5, fontweight="bold")
     fig.text(0.008, 0.902, "every checkpoint evaluated on all 40 clips × 4 replicas; line = mean over runs, band = min to max",
              ha="left", va="center", color=t["ink2"], fontsize=10)
-    fig.tight_layout(rect=(0, 0.12 if ncols < len(hl) else 0.08, 1, 0.86), w_pad=2.2)
+    fig.tight_layout(rect=(0, 0.14 if ncols < len(hl) else 0.08, 1, 0.86), w_pad=2.2)
     save(fig, name, theme, t, out_dir=out_dir)
 
 
 # ---------------------------------------------------------------- table
-def table(res, summ, keys, labels, has_v2=False, has_v3=False):
+def table(res, summ, keys, labels, has_v2=False, has_v3=False, has_v4=False):
     unit = "s" if has_v2 else "min"
     scale = 60.0 if has_v2 else 1.0
     fmt = (lambda v: f"{v * scale:.1f}") if has_v2 else (lambda v: f"{v:.2f}")
     lines = [f"| method | GPUs | runs | it/s | first ≥ 0.82 ({unit}) | held ×3 ({unit}) | speedup | GPU-min to target |",
              "|---|---|---|---|---|---|---|---|"]
-    best_k = "xmimic_v3_4gpu" if has_v3 and "xmimic_v3_4gpu" in keys else ("xmimic_v2_4gpu" if has_v2 and "xmimic_v2_4gpu" in keys else "xmimic_awlp")
+    best_k = ("xmimic_v4_4gpu" if has_v4 and "xmimic_v4_4gpu" in keys else
+              ("xmimic_v3_4gpu" if has_v3 and "xmimic_v3_4gpu" in keys else
+               ("xmimic_v2_4gpu" if has_v2 and "xmimic_v2_4gpu" in keys else "xmimic_awlp")))
     for k in keys:
         s, m = summ[k], res[k]
         bold = k == best_k
@@ -340,11 +380,12 @@ def main():
     os.makedirs(a.figures, exist_ok=True)
     res = load_results(a.results)
     summ = summarize(res)
-    has_v3 = any(k.startswith("xmimic_v3_") for k in res)
+    has_v4 = any(k.startswith("xmimic_v4_") for k in res)
+    has_v3 = has_v4 or any(k.startswith("xmimic_v3_") for k in res)
     has_v2 = has_v3 or any(k.startswith("xmimic_v2_") for k in res)
-    main_keys = [k for k in (MAIN_V3 if has_v3 else (MAIN_V2 if has_v2 else MAIN_V1)) if k in res]
-    all_keys = [k for k in (ALL_V3 if has_v3 else (ALL_V2 if has_v2 else ALL_V1)) if k in res]
-    curve_keys = [k for k in (CURVE_V3 if has_v3 else (CURVE_V2 if has_v2 else MAIN_V1)) if k in res]
+    main_keys = [k for k in (MAIN_V4 if has_v4 else (MAIN_V3 if has_v3 else (MAIN_V2 if has_v2 else MAIN_V1))) if k in res]
+    all_keys = [k for k in (ALL_V4 if has_v4 else (ALL_V3 if has_v3 else (ALL_V2 if has_v2 else ALL_V1))) if k in res]
+    curve_keys = [k for k in (CURVE_V4 if has_v4 else (CURVE_V3 if has_v3 else (CURVE_V2 if has_v2 else MAIN_V1))) if k in res]
     if has_v2 and not any(k.endswith("_long") for k in curve_keys):
         curve_keys = main_keys
     main_labels = MAIN_LABEL_V2 if has_v2 else MAIN_LABEL_V1
@@ -352,13 +393,13 @@ def main():
     for theme in ("light", "dark"):
         bars(res, summ, main_keys, main_labels, "time_to_target", theme, "Time to target on H100",
              "return ≥ 0.82 with 0 of 40 clips failed, held for 3 checkpoints; bar = mean, dots = runs",
-             left_in=2.15 if has_v2 else 2.0, has_v2=has_v2, has_v3=has_v3, out_dir=a.figures)
+             left_in=2.15 if has_v2 else 2.0, has_v2=has_v2, has_v3=has_v3, has_v4=has_v4, out_dir=a.figures)
         bars(res, summ, all_keys, all_labels, "time_to_target_all", theme, "Every layout, time to target on H100",
-             "bar = mean, dots = runs", left_in=4.3 if has_v2 else 4.1, has_v2=has_v2, has_v3=has_v3, out_dir=a.figures)
-        curves(res, curve_keys, main_labels, "learning_curves", theme, has_v2=has_v2, has_v3=has_v3, out_dir=a.figures)
-    print(table(res, summ, main_keys, main_labels, has_v2=has_v2, has_v3=has_v3))
+             "bar = mean, dots = runs", left_in=4.3 if has_v2 else 4.1, has_v2=has_v2, has_v3=has_v3, has_v4=has_v4, out_dir=a.figures)
+        curves(res, curve_keys, main_labels, "learning_curves", theme, has_v2=has_v2, has_v3=has_v3, has_v4=has_v4, out_dir=a.figures)
+    print(table(res, summ, main_keys, main_labels, has_v2=has_v2, has_v3=has_v3, has_v4=has_v4))
     print()
-    print(table(res, summ, all_keys, all_labels, has_v2=has_v2, has_v3=has_v3))
+    print(table(res, summ, all_keys, all_labels, has_v2=has_v2, has_v3=has_v3, has_v4=has_v4))
     for k in all_keys:
         s = summ[k]
         print(f"{k:20s} held {np.mean(s['held']):.3f}m ({np.mean(s['held'])*60:.1f}s) first {np.mean(s['first']):.3f}m it/s {np.mean(s['ips']):.2f} "

@@ -276,7 +276,7 @@ def test_policy_update(env):
     kv = ("critic", "critic_b", "opt_v")
     sv = H.max_rel({k: c0[k] for k in kv}, {k: c0_32[k] for k in kv})[0]
     err_v, where_v = H.max_rel({k: c0[k] for k in kv}, {k: c1[k] for k in kv})
-    report("policy update: critic vs reference (bf16)", "bf16", err_v, where_v, tol=max(sv, 1e-5), extra=f"(critic bf16 error scale {sv:.1e})")
+    report("policy update: critic vs reference (bf16)", "bf16", err_v, where_v, tol=max(2 * sv, 1e-5), extra=f"(critic bf16 error scale {sv:.1e})")  # triangle inequality: ref and fast round independently in bf16
     for k in ("pi", "v", "ir", "surv", "gn"):  # bf16 GEMM outputs: forward values differ at the bf16 level (2^-9 = 2e-3)
         report(f"policy update: stat {k}", "bf16", abs(float(s0[k]) - float(s1[k])) / max(abs(float(s0[k])), 1e-12), "", tol=2e-2)
     mask = env.ref.pi_mask
