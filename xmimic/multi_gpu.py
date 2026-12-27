@@ -35,19 +35,20 @@ import os
 import queue
 import threading
 import time
-from functools import partial
+from functools import cache, partial
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 from . import buffer as rb
+from . import fast_nets
 
 _WALK = []
 
 
 class _WalkProbe:
-    """TRACK LAYOUT generation 12, XMIMIC_WALK_PROBE=1 (a timing probe, it changes no value): where the host time of one program
+    """XMIMIC_WALK_PROBE=1 (a timing probe, it changes no value): where the host time of one program
     call goes. Every 8th call from call 100 on it counts the leaves of the arguments and of the result, times the pytree flatten
     of the arguments, the abstract value lookup of every leaf (what a call of an ahead-of-time compiled program does in Python
     for every leaf), and the call itself (wall and thread CPU). One line WALK per program after 60 samples and at the exit."""
@@ -104,12 +105,15 @@ class _WalkProbe:
         if len(self.rows) >= 60:
             self.say()
         return out
-from . import nets, trainer_class
+from . import contact_count, early, nets, trainer_class
 from .algorithm import flat32, widths
 from .aot_cache import AOTCache, AOTSpec
+from .card_copy import to_card
 from .config import Config
-from .runtime import RunLog, compile_all, freeze_gc, make_unflat, patch_cross_node_jax_cache, run_pipelined, write_json
+from .runtime import RunLog, compile_all, dump_wm_state, freeze_gc, make_unflat, patch_cross_node_jax_cache, run_pipelined, write_json
+from .screen import Screen
 from .sim import Sim
+from .startup import QuickStart
 
 ACTOR_KEYS = ("env", "obs_hist", "buf", "pi_b", "wm", "wm_b", "opt_wm", "step_acc", "sim_steps", "decay_at", "dec_nd", "dec_rs")
 ACTOR_KEYS_AWL = ("env", "obs_hist", "buf", "pi_b", "wm_b", "step_acc", "sim_steps", "decay_at", "dec_nd", "dec_rs")
@@ -119,18 +123,25 @@ FP_CHUNK = 25  # FP / FP1: iterations per trainer program (probe sweeps start at
 
 
 class _Holders:
-    """TRACK LEARNER, XMIMIC_PERSIST (MACH, the same values bit by bit): a message is copied into a holder on its card by a
+    """XMIMIC_PERSIST (MACH, the same values bit by bit): a message is copied into a holder on its card by a
     tiny program that donates the holder, so the reader finds it at the same device address in every pass."""
 
-    def __init__(self):
+    def __init__(self, pool=None):
+        self.pool, self.pending = pool, {}
         self.h, self.fn = {}, {}
         self.cp = jax.jit(lambda h, m: jax.tree.map(jnp.copy, m), donate_argnums=(0,), keep_unused=True)
 
     def make(self, name, template, dev):
         self.h[name] = jax.tree.map(lambda m: jax.device_put(np.zeros(m.shape, m.dtype), dev), template)
-        self.fn[name] = self.cp.lower(self.h[name], sds(template, dev)).compile()
+        if self.pool is None:
+            self.fn[name] = self.cp.lower(self.h[name], sds(template, dev)).compile()
+        else:
+            args = sds(template, dev)
+            self.pending[name] = self.pool.submit(lambda: self.cp.lower(args, args).compile())
 
     def __call__(self, name, msg):
+        if name in self.pending:
+            self.fn[name] = self.pending.pop(name).result()
         self.h[name] = self.fn[name](self.h[name], msg)
         return self.h[name]
 
@@ -139,7 +150,7 @@ _ARENA_GUARDS = []
 
 
 def _big_arena(dev, mb):
-    """TRACK LAYOUT generation 13, XMIMIC_ARENA_MB (the arena of TRACK PROFILE, made on the card itself): a free chunk of ``mb``
+    """XMIMIC_ARENA_MB (the arena of made on the card itself): a free chunk of ``mb``
     megabytes with a live guard array right behind it. The device allocator serves a request from the smallest free chunk that
     fits, so every buffer that fits comes from this chunk and the big free region behind the guard keeps its start."""
     n, tries = int(mb * 1048576) // 1024 * 256, 0
@@ -196,7 +207,7 @@ def make_unpack(template):
 
 
 def pack3(tree):
-    """A message tree as three flat vectors (float32, int32, bf16), always fresh buffers. TRACK LAYOUT: every leaf of a
+    """A message tree as three flat vectors (float32, int32, bf16), always fresh buffers. every leaf of a
     message is its own cross-GPU copy and its own host call, and an actor iteration sends about 40 leaves. Bits are kept:
     bool leaves travel as int32 0 / 1, other 32-bit integers are bit-cast."""
     f, i, h = [], [], []
@@ -240,8 +251,8 @@ def make_unpack3(template):
 
 
 def pack2(tree):
-    """pack3() with the int32 vector bit-cast into the float32 vector: (fp32 + int bits, bf16). TRACK LAYOUT generation
-    10: a state that travels between two GPUs. No small buffer is left (a small array's device_put may wait for its
+    """pack3() with the int32 vector bit-cast into the float32 vector: (fp32 + int bits, bf16),
+    for a state that travels between two GPUs. No small buffer is left (a small array's device_put may wait for its
     program), and every bit is kept (no arithmetic touches the values)."""
     f, i, h = pack3(tree)
     return jnp.concatenate((f, jax.lax.bitcast_convert_type(i, jnp.float32))), h
@@ -261,7 +272,7 @@ def make_unpack2(template):
 
 
 def make_carry_pack(template, max_bytes):
-    """TRACK LEARNER generation 13 (XMIMIC_PACK_CARRY): a carry tree as (tuple of its large leaves, ONE fp32 vector with every
+    """XMIMIC_PACK_CARRY: a carry tree as (tuple of its large leaves, ONE fp32 vector with every
     4-byte leaf of at most ``max_bytes``) -> (pack, unpack, number of packed leaves). Float32 leaves are copied, bool leaves
     travel as int32 0 / 1 and 32-bit integers as their bits (bit-cast, as in pack2), so every bit is kept. Leaves of other
     widths (bf16) and the large ones stay their own buffers: a copy of the weight matrices on every call would cost more
@@ -327,6 +338,8 @@ def learner_options(cfg):
     programs with MuJoCo Warp physics). CONCURRENT command-buffer scheduling is ~3 % faster on the learners and 5 % slower on
     the physics."""
     opts = dict(x.split(":", 1) for x in cfg.learner_xla.split(",") if x)
+    if "place" in os.environ.get("XMIMIC_FAST_OPTS", "").split(","):
+        opts["xla_gpu_enable_dynamic_slice_fusion"] = True
     return {"compiler_options": opts} if opts else {}
 
 
@@ -335,8 +348,33 @@ def sds(tree, dev):
     return jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=jax.sharding.SingleDeviceSharding(dev)), tree)
 
 
+def _boot_args(carry):
+    return carry["key"], carry["it"], carry["pi"], {k: carry[k] for k in CRITIC_KEYS}
+
+
+def _pair_boot(key, it, pi, critic):
+    """Make all first messages on the actor before copying them. Same casts, bit packing and key chains as the eager setup."""
+    lk = jax.random.fold_in(key, 7)
+    wk = jax.random.fold_in(key, 11)
+    second = {"key": jax.random.split(lk)[0], "it": it + 1}
+    packed = pack(pi)
+    msg = pack3({k: critic[k] for k in ("critic", "critic_b")})
+    return lk, wk, second, packed, make_unpack(pi)(packed), pack2(critic), msg
+
+
+def _boot_program(quick, dev):
+    """Prepare from the cached init signature while the trainer and library are built. No state is read or advanced."""
+    jobs = quick.found.result()
+    if not jobs:
+        return None
+    init = jobs["init"].result()[0]
+    if init is None:
+        return None  # ordinary cold start or cache recovery
+    return jax.jit(_pair_boot).lower(*sds(_boot_args(init.out_info), dev)).compile()
+
+
 def _bg_compile(fn_j, *avals, name="flat"):
-    """PROBE track, XMIMIC_LOG_BG=1 (machinery, same clock): compile the jitted ``fn_j`` for ``avals`` in a thread, inside the
+    """XMIMIC_LOG_BG=1 (machinery, same clock): compile the jitted ``fn_j`` for ``avals`` in a thread, inside the
     training clock and beside the first iterations (upstream compiles it on the main thread at the first log line, which
     stalls the dispatch loop once). The returned function waits for that compile at its first call. Same program."""
     box = {}
@@ -399,7 +437,7 @@ class Prober:
         P, nb = xm.P, xm.motion.num_bins
         self.state = jax.device_put({"pst": pst, "hist": jnp.zeros((P, c.hist, xm.obs_dim)), "fail_f": jnp.full((P,), -1, jnp.int32),
                                      "ep_fail": jnp.zeros(nb, jnp.float32)}, dev)  # fmt: skip
-        if c.eprobe_relay:  # PROBE track: the tile each probe plays now, and whether a first relay sweep has run
+        if c.eprobe_relay:  # the tile each probe plays now, and whether a first relay sweep has run
             self.state.update(jax.device_put({"tix": jnp.arange(P, dtype=jnp.int32), "relay_ok": jnp.zeros((), bool)}, dev))
         self.unpack = unpack
         self.sweep_j = jax.jit(self._sweep, donate_argnums=(0,))
@@ -431,7 +469,7 @@ class Prober:
         sp, sb = self.unpack(snap)
         pst = {**s["pst"], "done_eval": jnp.zeros(xm.P, bool), "failed_eval": jnp.zeros(xm.P, bool)}
         if c.eprobe_relay:
-            # PROBE track, --eprobe_relay 1 (as XMimic.eprobe_control does on one card): every probe goes on into the next
+            # --eprobe_relay 1 (as XMimic.eprobe_control does on one card): every probe goes on into the next
             # tile of its clip from the state in which it arrived. No reset and no lead, so a sweep is eprobe_tile steps.
             # A probe resets on the reference at its tile start only after a failure, at a clip's wrap and in the first sweep.
             tix = jnp.asarray(xm.ep_cyc)[s["tix"]]
@@ -456,7 +494,7 @@ class Prober:
             pst, hist, fail_f = st
             o = penv.observe(motion, pst)
             h = jnp.concatenate((hist[:, 1:], o[:, None]), 1)
-            a = nets.pi_apply(sp, sb, h, motion.goal(pst["f"], c.goal_frames), xm.ref)
+            a = nets.pi_apply(sp, sb, h, motion.goal(pst["f"], c.goal_frames), xm.ref, native=fast_nets.opt("chain"))
             alive = ~pst["done_eval"]
             f_now = pst["f"]
             pst, out = penv.step_core(model, motion, pst, a, lean=bool(c.eprobe_lean))
@@ -464,7 +502,7 @@ class Prober:
             pst = {**pst, "done_eval": pst["done_eval"] | (pst["f"] >= stop), "f": jnp.minimum(pst["f"], fcap)}
             return pst, h, fail_f
 
-        # PROBE track, --eprobe_trip 1: after lead + tile steps every probe is past its tile (a probe starts at most lead frames
+        # --eprobe_trip 1: after lead + tile steps every probe is past its tile (a probe starts at most lead frames
         # before it), and the further steps record nothing. The bound is then a device value (a while loop).
         n_steps = (lead + c.eprobe_tile) if c.eprobe_trip else (c.eprobe_lead_max + c.eprobe_tile)
         if c.eprobe_relay:
@@ -528,7 +566,7 @@ def _prober_child(cfg_dict, todo, done, gpu, packed):
     os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
     os.environ.pop("XLA_PYTHON_CLIENT_MEM_FRACTION", None)
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-    # only the prober's GPU: no CUDA context on the others (TRACK LAYOUT: also when the variable is not set, else the
+    # only the prober's GPU: no CUDA context on the others (also when the variable is not set, else the
     # child would take GPU 0, the actor's card)
     os.environ["CUDA_VISIBLE_DEVICES"] = visible.split(",")[gpu] if visible else str(gpu)
     try:
@@ -612,17 +650,18 @@ class ProberProcess:
 
 
 # ---------------------------------------------------------------- entry
-def run(cfg: Config):
+def run(cfg: Config, read=None):
+    """``read``: a read of the packed motion store that runs already (compact_io.prefetch)."""
     layout = cfg.layout
     assert layout != "1GPU", "the 1GPU layout runs in single_gpu.py"
     probing = cfg.eprobe_share > 0
     prober = None
-    # TRACK LAYOUT, XMIMIC_PROBER_PROC=1: ALP / AWLP run their prober as a PROCESS on the layout's last GPU (the form that AL
+    # XMIMIC_PROBER_PROC=1: ALP / AWLP run their prober as a PROCESS on the layout's last GPU (the form that AL
     # and AWL use on a shared card) instead of a thread of the trainer. MEASURED on H200: with the prober thread, 6 of 6
     # runs with flat consts died in a Warp graph capture of the actor at the prober's first sweep (CUDA error 904 / 901).
     # A prober process shares no CUDA context, no Warp graph cache, no callback lock and no GIL with the trainer.
     prober_proc = os.environ.get("XMIMIC_PROBER_PROC", "0") == "1" and layout in ("ALP", "AWLP")
-    # TRACK LAYOUT generation 10, XMIMIC_PROBER_THREAD=1 (layout AWLL): the prober is a THREAD of the trainer on the GPU
+    # XMIMIC_PROBER_THREAD=1 (layout AWLL): the prober is a THREAD of the trainer on the GPU
     # --prober_gpu, as upstream ALP / AWLP have it on their own card. No prober process, so no CUDA MPS daemon (MEASURED
     # generation 8: the daemon costs the trainer 2.8 to 4.6 percent, and the policy dispatch is 6.6 against 4.3 ms). With
     # NablaEngine physics there is no Warp graph capture in the loop (the crash of the thread prober was in a capture).
@@ -638,7 +677,7 @@ def run(cfg: Config):
         prober = ProberProcess(cfg, gpu=gpu, packed=layout != "FP1")
     devs = jax.devices()
     patch_cross_node_jax_cache()
-    # TRACK LAYOUT, XMIMIC_DEV_MAP="a,w,l,p" (a test): the GPU index of each role of AWL / AWLP (actor, world-model learner,
+    # XMIMIC_DEV_MAP="a,w,l,p" (a test): the GPU index of each role of AWL / AWLP (actor, world-model learner,
     # policy learner, prober). Roles may share a GPU, for example "0,0,1,1" runs AWLP's four roles on two cards.
     dev_map = [int(x) for x in os.environ.get("XMIMIC_DEV_MAP", "").split(",") if x != ""]
     n_need = max(dev_map) + 1 if dev_map else cfg.gpus
@@ -647,10 +686,24 @@ def run(cfg: Config):
     env_rec = {k: v for k, v in sorted(os.environ.items()) if k.startswith(("XM_", "XMIMIC_", "XMK_", "XLA_")) or k == "CUDA_VISIBLE_DEVICES"}
     meta = {**dataclasses.asdict(cfg), "gpus": cfg.gpus, "_env": env_rec}
     write_json(os.path.join(cfg.log_dir, "args.json"), meta)
+    if read is not None:
+        # JAX imports about 30 modules at its first use, the stored programs bring in two more. All of it here, before threads need
+        # them: two threads that import parts of jaxlib at once can find half a module.
+        from jax.experimental import multihost_utils  # noqa: F401
+
+        from . import compact_motion  # noqa: F401
+
+        jnp.asarray(np.zeros(1, np.float32)), jnp.empty(1, np.float32, device=devs[0])
     t_proc = time.time()
+    quick = QuickStart(cfg, read) if QuickStart.possible(cfg, read) else None
+    if quick and layout == "AWLL" and cfg.ens_members == 1 and os.getenv("XMIMIC_PAIR_START") == "1":
+        quick.pair_boot = quick.pool.submit(_boot_program, quick, devs[0])
+    if read is not None:
+        read.place(lambda a: to_card(a, devs[0]))
     with jax.default_device(devs[0]):
-        xm = trainer_class(cfg)(cfg, probes=False)  # probe sweeps, if any, run on a prober
-        consts, carry = xm.init(jax.random.PRNGKey(cfg.seed))
+        xm = trainer_class(cfg)(cfg, probes=False, compact_read=read, lazy_engine=quick is not None)  # probe sweeps, if any, run on a prober
+        key = jax.random.PRNGKey(cfg.seed)
+        consts, carry = quick.state(xm, key) if quick else xm.init(key)
     if probing and prober_thr:
         prober = Prober(xm, devs[cfg.prober_gpu if cfg.prober_gpu >= 0 else 0], jax.random.PRNGKey(cfg.seed + 99), make_unpack(carry["avg"]))
         print(f"XMIMIC_PROBER_THREAD=1: the prober is a thread of the trainer on GPU {cfg.prober_gpu if cfg.prober_gpu >= 0 else 0}", flush=True)
@@ -658,7 +711,7 @@ def run(cfg: Config):
         unpack_snap = make_unflat(carry["avg"]) if layout == "FP" else make_unpack(carry["avg"])
         prober = Prober(xm, devs[dev_map[cfg.gpus - 1] if dev_map else cfg.gpus - 1], jax.random.PRNGKey(cfg.seed + 99), unpack_snap)
 
-    owed = [False]  # PROBE track, --eprobe_catchup 1: a due sweep waits for the busy prober
+    owed = [False]  # --eprobe_catchup 1: a due sweep waits for the busy prober
 
     def prober_hand_off(it_done, snapshot, set_into, span=1):
         """After iteration ``it_done``, the last of ``span`` iterations since the previous call: apply a finished sweep, and
@@ -670,7 +723,7 @@ def run(cfg: Config):
         if res is not None and res[1]:
             set_into(res[0])
         due = any(t >= cfg.eprobe_start and t % cfg.eprobe_every == 0 for t in range(it_done - span + 1, it_done + 1))
-        if cfg.eprobe_catchup:  # PROBE track: a sweep that fell due while the prober was busy waits for it (not skipped)
+        if cfg.eprobe_catchup:  # a sweep that fell due while the prober was busy waits for it (not skipped)
             due = due or owed[0]
             owed[0] = due and not prober.idle()
         if prober.idle() and due:
@@ -691,8 +744,11 @@ def run(cfg: Config):
         _run_fp(**ctx)
     elif layout in ("AL", "ALP"):
         _run_al(**ctx)
+    elif layout == "AWLL" and cfg.ens_members > 1:
+        from .awll_ens import run_awll_ens
+        run_awll_ens(**ctx, quick=quick)
     else:
-        _run_awl(**ctx)
+        _run_awl(**ctx, quick=quick)
 
 
 def _setup_line(cfg, devs, compile_s, t_proc, t_c, prober, xm):
@@ -703,6 +759,7 @@ def _setup_line(cfg, devs, compile_s, t_proc, t_c, prober, xm):
 
 def _finish(prober, t0, it):
     print(f"done: {it} iterations in {(time.time() - t0) / 60:.2f} min", flush=True)
+    contact_count.report()
     if prober is not None:
         prober.close()
 
@@ -763,7 +820,7 @@ def _run_fp(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ext
 # ---------------------------------------------------------------- AL, ALP: actor | policy learner (| prober)
 def _run_al(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, extra_cols, t_proc):
     n_tail = int(os.environ.get("XMIMIC_AL_WM_TAIL", "0"))
-    if n_tail > 0:  # TRACK LAYOUT: the last n_tail world-model updates run on the learner's GPU
+    if n_tail > 0:  # the last n_tail world-model updates run on the learner's GPU
         return _run_al_split(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, extra_cols, t_proc, n_tail)
     devA, devL = devs[0], devs[1]
     unpack_pi = make_unpack(carry["pi"])
@@ -781,7 +838,7 @@ def _run_al(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ext
         tmp, cstats = xm.collect(consts, tmp, k_c, n)
         tmp = xm.decay_tick(tmp, it, cstats)  # the LR-decay trigger needs the collection stats: decided here, sent along
         tmp, wstats = xm.wm_updates(tmp, k_w, xm.wm_lr(lr, it))
-        msg = {"batch": xm.sample_policy_batch(consts, tmp["buf"], k_b), "wm": tmp["wm"], "wm_b": tmp["wm_b"], "pi_b": tmp["pi_b"],
+        msg = {"batch": xm.sample_policy_batch(consts, tmp["buf"], k_b, practice=tmp["env"].get("practice")), "wm": tmp["wm"], "wm_b": tmp["wm_b"], "pi_b": tmp["pi_b"],
                "decay_at": tmp["decay_at"] + 0}  # fmt: skip
         out = {k: tmp[k] for k in cA}
         out["it"] = it + 1
@@ -798,7 +855,7 @@ def _run_al(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ext
     pi_w = jax.device_put(jax.jit(pack)(cL["pi"]), devA)
     warm_in = {**cA, "pi": unpack_pi(pi_w)}
     sched = StepCounts(cfg.utd, float(jax.device_get(cA["step_acc"])))  # the warm-up does not touch step_acc
-    # TRACK LAYOUT generation 7 (MACH, the switches of _run_awl in the published two-card loop): XMIMIC_FLAT_CONSTS=1 = the
+    # (MACH, the switches of _run_awl in the published two-card loop): XMIMIC_FLAT_CONSTS=1 = the
     # actor program takes the leaves of ``consts`` as a flat tuple (the Python flatten of the MJX model costs 3.8 ms per
     # call). XMIMIC_ACTOR_HOLD=K = the actor thread keeps the buffers of its last K iterations, so the buffer addresses
     # repeat and MuJoCo Warp finds its stored CUDA graph instead of capturing a new one (about 9 ms of host time each).
@@ -828,7 +885,7 @@ def _run_al(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ext
     _setup_line(cfg, devs, time.time() - t_c, t_proc, t_c, prober, xm)
 
     log = None
-    if cfg.clock_prime >= 1:  # PROBE track (as _run_awl): set-up work that upstream runs inside the clock, the run log and
+    if cfg.clock_prime >= 1:  # (as _run_awl): set-up work that upstream runs inside the clock, the run log and
         t_p = time.time()     # the compile of the small flat program
         log = RunLog(xm, cfg, t_p, avg_template, meta, extra_cols, motion_dev=(consts_L["motion"], devL))
         flat_j = flat_j.lower(cL["avg"]).compile()
@@ -838,13 +895,13 @@ def _run_al(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ext
             del scratch
         print(f"clock prime {cfg.clock_prime}: {time.time() - t_p:.1f} s (excluded from the training clock)", flush=True)
         write_json(os.path.join(cfg.log_dir, "prime.json"), {"prime_s": time.time() - t_p, "clock_prime": cfg.clock_prime})
-    # PROBE track: XMIMIC_STATS_HOST=1 as in _run_awl (NATIVE_01). The statistics of an iteration are fetched to the host one
+    # XMIMIC_STATS_HOST=1 as in _run_awl. The statistics of an iteration are fetched to the host one
     # iteration later, so the log line stacks numpy rows and no longer runs about 1,300 small programs on the learner card.
     st_host, n_h = os.environ.get("XMIMIC_STATS_HOST", "0") == "1", [0]
     print(f"statistics fetched to the host one iteration late: {st_host}", flush=True)
     freeze_gc()
     t0 = time.time()
-    if os.environ.get("XMIMIC_LOG_BG", "0") in ("1", "2") and cfg.clock_prime == 0:  # PROBE track: see _bg_compile
+    if os.environ.get("XMIMIC_LOG_BG", "0") in ("1", "2") and cfg.clock_prime == 0:  # see _bg_compile
         flat_j = _bg_compile(flat_j, sds(avg_template, devL), name="flat")
     warm_out, _ = warm_c(consts, warm_in)
     cA = {k: warm_out[k] for k in cA}
@@ -930,7 +987,7 @@ def _run_al(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ext
 
 # ---------------------------------------------------------------- AL with the world-model updates split over the two GPUs
 def _run_al_split(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, extra_cols, t_proc, n_tail):
-    """TRACK LAYOUT (generation 6), XMIMIC_AL_WM_TAIL=t: layout AL with the LAST t of the iteration's world-model updates on
+    """XMIMIC_AL_WM_TAIL=t: layout AL with the LAST t of the iteration's world-model updates on
     the learner's GPU. In AL the actor's GPU carries collection + all world-model updates and bounds the period on H200
     (about 40 ms against 29 ms on the learner's GPU). Here the actor's GPU runs two programs per iteration: (1) collection,
     the LR-decay trigger, the windows of ALL world-model updates and the imagination batch, (2) the first wm_batches - t
@@ -962,7 +1019,7 @@ def _run_al_split(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, met
         tmp = xm.decay_tick(tmp, it, cstats)
         W = keyed_map(lambda k: xm.sample_wm_batch(tmp["buf"], k), jax.random.split(k_w, cfg.wm_batches))  # as xm.wm_updates
         wm_b = fresh(tmp["wm_b"])
-        msg = {"batch": xm.sample_policy_batch(consts, tmp["buf"], k_b), "wm_b": wm_b, "pi_b": fresh(tmp["pi_b"]),
+        msg = {"batch": xm.sample_policy_batch(consts, tmp["buf"], k_b, practice=tmp["env"].get("practice")), "wm_b": wm_b, "pi_b": fresh(tmp["pi_b"]),
                "decay_at": tmp["decay_at"] + 0, "W": jax.tree.map(lambda x: x[n_head:], W), "lr": lr}  # fmt: skip
         out = {k: tmp[k] for k in cA}
         out["it"] = it + 1
@@ -1072,7 +1129,7 @@ def _run_al_split(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, met
     q_pi, q_wm, q_msg, q_focus = queue.Queue(), queue.Queue(), queue.Queue(), queue.Queue()
     actor_state = {"cA": cA, "error": None}
     a_hold, ring = int(os.environ.get("XMIMIC_ACTOR_HOLD", "0")), []  # see _run_awl
-    # TRACK LAYOUT generation 7, XMIMIC_AL_PACK=1 (MACH, bits kept by pack3 / make_unpack3): MEASURED on H200, the actor
+    # XMIMIC_AL_PACK=1 (MACH, bits kept by pack3 / make_unpack3): MEASURED on H200, the actor
     # thread of the split layout is the period, because its hand-over call blocks 23 to 26 ms (a copy of SMALL leaves does
     # not return before the producing programs are done). One packed message returns at once, so the next collection is
     # dispatched while the card still works. The pack runs on the actor's GPU, the unpack on the learner's GPU.
@@ -1198,8 +1255,41 @@ def _run_al_split(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, met
         f"{k_} {1e3 * float(np.median(v_)):.2f} / {1e3 * float(np.mean(v_)):.2f}" for k_, v_ in host_a.items() if v_), flush=True)
 
 
+def _bones_screen_update(screen, cfg, env, dev_env, avg_state, wm, wm_b, bc_np, elapsed: float, it: int):
+    from . import bones_curriculum as bc
+
+    t_s = time.time()
+    avg_pi, avg_pi_b = avg_state
+    jax.block_until_ready((avg_pi, avg_pi_b, wm, wm_b))
+    margin, body_err = screen(avg_pi, avg_pi_b, wm, wm_b)
+    pool = bc.build_review_segments(
+        bc_np["bin_clip"], bc_np["bin_start"], bc_np["clip_start"], bc_np["clip_end"],
+        margin, body_err, lead_frames=cfg.screen_lead_frames, max_pool=cfg.review_pool_cap,
+    )
+    cap = cfg.review_pool_cap
+    n_act = int(pool["count"])
+    n_fail_wm = int((np.maximum.reduceat(np.asarray(margin), bc_np["first_bin"]) >= 1.0).sum())
+    rf = np.zeros((cap,), np.int32)
+    ra = np.full((cap,), 2.0, np.float32)
+    rb_ = np.full((cap,), 1.0, np.float32)
+    rf[:n_act] = pool["frames"][:n_act]
+    ra[:n_act] = pool["alpha"][:n_act]
+    rb_[:n_act] = pool["beta"][:n_act]
+    new_env = {
+        **env,
+        "rev_frames": jax.device_put(rf, dev_env),
+        "rev_alpha": jax.device_put(ra, dev_env),
+        "rev_beta": jax.device_put(rb_, dev_env),
+        "rev_active": jax.device_put(np.int32(n_act), dev_env),
+        "rev_share": jax.device_put(np.float32(cfg.review_share), dev_env),
+    }
+    print(f"[screen] t={elapsed:.1f}s it={it} risky={n_act} fails_wm={n_fail_wm} pool={cap} share={cfg.review_share:.2f} "
+          f"dt={time.time() - t_s:.2f}s", flush=True)
+    return new_env
+
+
 # ---------------------------------------------------------------- AWL, AWLP: actor | world-model learner | policy learner (| prober)
-def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, extra_cols, t_proc):
+def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, extra_cols, t_proc, quick=None):
     """Iteration i: the actor collects with policy i-1 and samples the imagination batch; the world-model learner appends
     the actor's transitions of iteration i-1 to its replica of the replay buffer (the actor sends the rows it wrote) and
     runs the iteration's world-model updates; the policy learner updates on the actor's batch of iteration i-1 with the
@@ -1207,14 +1297,14 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     assert prober is not None or cfg.eprobe_share <= 0 or cfg.layout == "AWLP"
     _m = [int(x) for x in os.environ.get("XMIMIC_DEV_MAP", "").split(",") if x != ""]
     devA, devW, devL = (devs[_m[0]], devs[_m[1]], devs[_m[2]]) if _m else (devs[0], devs[1], devs[2])
-    # TRACK LAYOUT generation 7, XMIMIC_CRIT_DEV=<GPU index> (MACH: the same programs, messages, order and staleness): the
+    # XMIMIC_CRIT_DEV=<GPU index> (MACH: the same programs, messages, order and staleness): the
     # critic fit of --critic_offload runs on this GPU instead of the world-model learner's GPU. In AWLP the prober's GPU
     # (index 3) is idle between the sweeps, and the critic fit is 5.2 of the 19.8 ms of the world-model GPU's round on H200.
     # It pays when that round bounds the period (more world-model updates per iteration, or a faster policy update).
     _cd = os.environ.get("XMIMIC_CRIT_DEV", "")
     _cds = [int(x) for x in _cd.split(",") if x != ""]
     devC = devs[_cds[0]] if _cds else devW
-    # TRACK LAYOUT generation 10, XMIMIC_CRIT_DEV=<a>,<b> in the pair form (the same programs, order and staleness as with
+    # XMIMIC_CRIT_DEV=<a>,<b> in the pair form (the same programs, order and staleness as with
     # one critic GPU): the critic fit of a pair's FIRST update runs on GPU a, the fit of its SECOND update on GPU b. With
     # a, b = learner 1's and learner 2's GPU every fit runs on the card that made its input, and the two fits of a pass
     # no longer sit on one learner card beside its gradient (MEASURED generation 9: learner 2's card 85 to 90 percent
@@ -1223,6 +1313,7 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     n_max = math.ceil(1.0 / cfg.utd - 1e-9)  # collection steps per iteration: floor(acc) <= ceil(1 / utd)
     f32 = jnp.float32
     unpack_pi, unpack_wm = make_unpack(carry["pi"]), make_unpack(carry["wm"])
+    wm_key = "wm_avg" if cfg.wm_ema > 0.0 else "wm"  # the weights the screen sees
     learner = _policy_learner(xm)
     co = bool(cfg.critic_offload)
     if co:
@@ -1246,7 +1337,7 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
         if cfg.hard_follow > 0 and cfg.hard_slots > 0:
             msg_w["bin_fail"] = tmp["env"]["bin_fail"] + 0
         fw_pi = xm._follow_w(tmp["env"]) if (cfg.hard_follow_pi > 0 and cfg.hard_slots > 0) else None
-        msg_l = {"batch": xm.sample_policy_batch(consts, tmp["buf"], k_b, fw=fw_pi), "pi_b": jax.tree.map(lambda x: x + 0, tmp["pi_b"]),
+        msg_l = {"batch": xm.sample_policy_batch(consts, tmp["buf"], k_b, fw=fw_pi, practice=tmp["env"].get("practice"), update=it), "pi_b": jax.tree.map(lambda x: x + 0, tmp["pi_b"]),
                  "decay_at": tmp["decay_at"] + 0}  # fmt: skip
         out = {k: tmp[k] for k in cA}
         out["it"] = it + 1
@@ -1265,9 +1356,14 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
         wm_in_cr = {"buf": buf, "wm": cW["wm"], "wm_b": msg_w["wm_b"], "opt_wm": cW["opt_wm"]}
         if "bin_fail" in msg_w:
             wm_in_cr["env"] = {"bin_fail": msg_w["bin_fail"]}
-        tmp, wstats = xm.wm_updates(wm_in_cr, k_w, xm.wm_lr(lr, it))
-        out = {"buf": tmp["buf"], "wm": tmp["wm"], "opt_wm": tmp["opt_wm"], "key": key, "it": it + 1}
-        return out, {"wm": pack(tmp["wm"]), "wm_b": jax.tree.map(lambda x: x + 0, msg_w["wm_b"])}, {"wm": wstats["wm"][-1], "wm8": wstats["wm8"][-1]}
+        tmp, wstats = xm.wm_updates(wm_in_cr, k_w, xm.wm_lr(lr, it, cW.get("wm_schedule")))
+        out, wm = {"buf": tmp["buf"], "wm": tmp["wm"], "opt_wm": tmp["opt_wm"], "key": key, "it": it + 1}, tmp["wm"]
+        if "wm_schedule" in cW:
+            out["wm_schedule"] = cW["wm_schedule"]
+        if cfg.wm_ema > 0.0:
+            out["wm_avg"] = xm.wm_average(cW["wm_avg"], wm, it)
+            wm = xm.wm_for_policy(out["wm_avg"], wm, it)
+        return out, {"wm": pack(wm), "wm_b": jax.tree.map(lambda x: x + 0, msg_w["wm_b"])}, {"wm": wstats["wm"][-1], "wm8": wstats["wm8"][-1]}
 
     def pol_learner(consts, cL, msg_l, msg_wm):
         return learner(consts, cL, {**msg_l, "wm": unpack_wm(msg_wm["wm"]), "wm_b": msg_wm["wm_b"]})
@@ -1301,13 +1397,13 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
         fresh = lambda t: jax.tree.map(lambda x: x + 0, t)  # noqa: E731  (the message must not alias the donated carry)
         return {"critic": critic, "critic_b": critic_b, "opt_v": opt_v}, {"critic": fresh(critic), "critic_b": fresh(critic_b)}, {"v": v_losses[-1], **chk}
 
-    # AWLL (TRACK LAYOUT): the policy update on two GPUs. Each learner GPU runs the imagination and its backward pass on
+    # AWLL: the policy update on two GPUs. Each learner GPU runs the imagination and its backward pass on
     # half of the actor's batch (same key, same policy, world model and critic); learner 1 averages the two gradients and
     # runs the clips, the MuonAdam step and the weight average, then sends the packed policy to learner 2 and the actor.
     # The rollouts of a batch are independent, so this is the unsplit update up to the fp32 summation order.
     split = cfg.layout == "AWLL"
     devL2 = devs[3] if split else None
-    Bh = cfg.pi_batch // 2
+    Bh = cfg.pi_rows // 2
     to32 = lambda t: jax.tree.map(lambda x: x.astype(f32), t)  # noqa: E731
 
     def _part_in(pi, msg_l, msg_wm, msg_c, update_index):
@@ -1341,7 +1437,7 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
         stats = {**{k: 0.5 * (st1[k] + st2[k]) for k in st1}, "gn": gn, "lr": lr, "pi_lr": pi_lr, "nonfinite": new["nonfinite"].astype(f32)}
         return out, pack(new["pi"]), pack(new["avg"]), stats
 
-    # THE PAIR FORM (TRACK LAYOUT generation 8, label ALGO, layout AWLL with XMIMIC_PAIR=1): one pass of the loop makes TWO
+    # THE PAIR FORM (layout AWLL with XMIMIC_PAIR=1): one pass of the loop makes TWO
     # policy updates. Both learner GPUs take a WHOLE-batch gradient side by side at the policy of the pair start, learner 1
     # on actor batch k and learner 2 on batch k+1. Learner 1 then makes the two updates in order, each with ONE gradient
     # (the second gradient is one update old when it is applied). The actor runs two iterations per pass with the policy
@@ -1349,24 +1445,37 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     # two upstream updates. Screened as XMIMIC_ACTOR_LAG=1 + XMIMIC_PI_DELAY=2 (xm1/notes/LAYOUT_NOTES.md 13 and 14).
     pair = split and os.environ.get("XMIMIC_PAIR", "0") == "1"
     unify_pair = pair and os.environ.get("XMIMIC_UNIFY_PAIR_GRADS", "1") != "0"
-    crit2 = pair and co and devC2 is not None and devC2 != devC
-    # TRACK LAYOUT generation 24, XMIMIC_PAIR_LWP=beta (ALGO, 0 = off): learner 2 computes the gradient of a pass's second
+    # In the persistent pair pipeline, the critic worker serializes both fits.
+    # An explicit repeated device keeps its state resident between the two calls.
+    crit2 = pair and co and devC2 is not None and (devC2 != devC or os.environ.get("XMIMIC_PERSIST") == "1")
+    # XMIMIC_PAIR_LWP=beta (ALGO, 0 = off): learner 2 computes the gradient of a pass's second
     # update at the pass-start policy plus beta times the last update step (a prediction of the policy that the update is
     # applied to), in place of the pass-start policy itself (one update old).
     lwp = float(os.environ.get("XMIMIC_PAIR_LWP", "0")) if pair else 0.0
+    white_on = bool(cfg.pi_white > 0.0)
+    if white_on and not (pair and unify_pair and os.environ.get("XMIMIC_PACK_MSGS", "0") == "1"):
+        raise ValueError("--pi_white in AWLL requires XMIMIC_PAIR=1, XMIMIC_UNIFY_PAIR_GRADS=1, and XMIMIC_PACK_MSGS=1")
+
+    if cfg.pi_excursion:
+        if not unify_pair or lwp:
+            raise ValueError("pi_excursion needs XMIMIC_PAIR=1, XMIMIC_UNIFY_PAIR_GRADS=1 and XMIMIC_PAIR_LWP=0")
+        from .fast import _pair_excursion
 
     def pair_grads(consts, c_s, pi_pk, msg_l, msg_wm, msg_c):
         """Shared gradient stage for both pair learners (packed bf16 weights, upcast so gradient leaves stay fp32).
         Learner 1 starts at (key, it); learner 2 starts one split and +1 ahead so both compile to one identical StableHLO."""
         key1, k_p = jax.random.split(c_s["key"])
         key2, _ = jax.random.split(key1)
-        g, st, crit, k_c = xm.policy_part(consts, _part_in(to32(unpack_pi(pi_pk)), msg_l, msg_wm, msg_c, c_s["it"]), k_p, msg_l["batch"], 0, cfg.pi_batch)
+        if white_on:
+            g, st, crit, k_c, wc = xm.policy_part(consts, _part_in(to32(unpack_pi(pi_pk)), msg_l, msg_wm, msg_c, c_s["it"]), k_p, msg_l["batch"], 0, cfg.pi_rows, return_white=True, pair_even=True)
+            return {"key": key2, "it": c_s["it"] + 2}, g, st, {**crit, "k": k_c, "lr": xm.critic_lr(xm.lr_at(c_s["it"].astype(f32)))}, wc
+        g, st, crit, k_c = xm.policy_part(consts, _part_in(to32(unpack_pi(pi_pk)), msg_l, msg_wm, msg_c, c_s["it"]), k_p, msg_l["batch"], 0, cfg.pi_rows)
         return {"key": key2, "it": c_s["it"] + 2}, g, st, {**crit, "k": k_c, "lr": xm.critic_lr(xm.lr_at(c_s["it"].astype(f32)))}
 
     def lead_grads_pair(consts, cL, msg_l, msg_wm, msg_c):
         """Learner 1, gradient stage of the pair's first update: the whole batch at the newest policy."""
         _, k_p = jax.random.split(cL["key"])
-        g, st, crit, k_c = xm.policy_part(consts, _part_in(cL["pi"], msg_l, msg_wm, msg_c, cL["it"]), k_p, msg_l["batch"], 0, cfg.pi_batch)
+        g, st, crit, k_c = xm.policy_part(consts, _part_in(cL["pi"], msg_l, msg_wm, msg_c, cL["it"]), k_p, msg_l["batch"], 0, cfg.pi_rows)
         return g, st, {**crit, "k": k_c, "lr": xm.critic_lr(xm.lr_at(cL["it"].astype(f32)))}
 
     def follow_grads_pair(consts, c2, pi_pk, msg_l, msg_wm, msg_c):
@@ -1375,19 +1484,22 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
         split further, its iteration count + 1."""
         key1, _ = jax.random.split(c2["key"])
         key2, k_p = jax.random.split(key1)
-        g, st, crit, k_c = xm.policy_part(consts, _part_in(to32(unpack_pi(pi_pk)), msg_l, msg_wm, msg_c, c2["it"] + 1), k_p, msg_l["batch"], 0, cfg.pi_batch)
+        g, st, crit, k_c = xm.policy_part(consts, _part_in(to32(unpack_pi(pi_pk)), msg_l, msg_wm, msg_c, c2["it"] + 1), k_p, msg_l["batch"], 0, cfg.pi_rows)
         return {"key": key2, "it": c2["it"] + 2}, g, st, {**crit, "k": k_c, "lr": xm.critic_lr(xm.lr_at((c2["it"] + 1).astype(f32)))}
 
-    def pair_apply(cL, g, st, msg_l):
+    def pair_apply(cL, g, st, msg_l, wc=None):
         """Learner 1, update stage on ONE whole-batch gradient (no donation: the gradient stage still reads cL)."""
         it = cL["it"]
         itf = it.astype(f32)
         lr = xm.lr_at(itf)
-        pi_lr = lr * xm.pi_mult(itf, msg_l["decay_at"].astype(f32))
+        pi_lr = lr * xm.pi_mult(itf, msg_l["decay_at"].astype(f32), cL.get("pi_inv_span"))
         key, _ = jax.random.split(cL["key"])
-        new, gn = xm.policy_apply({**cL, "pi_b": msg_l["pi_b"]}, g, pi_lr)
+        new, gn = xm.policy_apply({**cL, "pi_b": msg_l["pi_b"]}, g, pi_lr, white_now=wc, pair_even=white_on)
         out = {**{k: new.get(k, cL[k]) for k in cL}, "key": key, "it": it + 1}
         res = (out, pack(new["pi"]), pack(new["avg"]), {**st, "gn": gn, "lr": lr, "pi_lr": pi_lr, "nonfinite": new["nonfinite"].astype(f32)})
+        if cfg.pi_excursion:
+            # Alternate the two imagined policies only. Data collection still uses pack(new["pi"]).
+            res += _pair_excursion(new, cfg.pi_excursion, cfg.pi_excursion_at, pack)
         if lwp > 0:  # the predicted policy for learner 2: this update's step once more (fp32, then packed)
             res += (pack(jax.tree.map(lambda n_, o_: n_ + lwp * (n_ - o_), new["pi"], cL["pi"])),)
         return res
@@ -1413,49 +1525,102 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
                 loss, 0.5 * (sA_["pi"] + sB_["pi"]))  # fmt: skip
 
     t_c = time.time()
-    put = partial(jax.device_put, may_alias=False) if _m else jax.device_put  # roles that share a GPU must never share a buffer
+    put = partial(jax.device_put, may_alias=False) if _m else jax.device_put  # never share donated buffers
+
+    @cache
+    def motion_on(dev):
+        # The critic and learner never donate motion. Keep just one replica per GPU.
+        return jax.device_put({"motion": consts["motion"]}, dev)
+
     cA = {k: carry[k] for k in ACTOR_KEYS_AWL + (("wspace_dw",) if "wspace_dw" in carry else ())}
     cA["key"], cA["it"] = carry["key"], carry["it"]
-    cL = put({**{k: carry[k] for k in LEARNER_KEYS if not (co and k in CRITIC_KEYS)}, "key": jax.random.fold_in(carry["key"], 7),
+    boot_task = getattr(quick, "pair_boot", None)
+    boot = boot_task.result() if boot_task and unify_pair and crit2 and not _m and os.getenv("XMIMIC_PACK_MSGS") == "1" else None
+    if boot:
+        lk, wk, second, pi_w, warm_pi, critic0, critic_msg = boot(*_boot_args(carry))
+    else:
+        lk = jax.random.fold_in(carry["key"], 7)
+    cL = put({**{k: carry[k] for k in LEARNER_KEYS if not (co and k in CRITIC_KEYS)}, "key": lk,
               "it": carry["it"]}, devL)  # fmt: skip
     if co:
-        cC = put({k: carry[k] for k in CRITIC_KEYS}, devC)
-        consts_W = put({"motion": consts["motion"]}, devC)  # (only the critic fit reads it: it lives on the critic's GPU)
+        cC = put(critic0 if boot else {k: carry[k] for k in CRITIC_KEYS}, devC)
+        consts_W = motion_on(devC)
         if crit2:
-            consts_W2 = put({"motion": consts["motion"]}, devC2)
+            consts_W2 = motion_on(devC2)
             un_cC = make_unpack2({k: carry[k] for k in CRITIC_KEYS})
-            cC = jax.jit(pack2)(cC)  # the critic state in its travel form, on the GPU of the first fit of the run
+            if not boot:
+                cC = jax.jit(pack2)(cC)  # the critic state in its travel form, on the GPU of the first fit of the run
         msg_c = put({"critic": carry["critic"], "critic_b": carry["critic_b"]}, devL)
-    cW = put({"buf": carry["buf"], "wm": carry["wm"], "opt_wm": carry["opt_wm"], "key": jax.random.fold_in(carry["key"], 11), "it": carry["it"]}, devW)
-    consts_L = put({"motion": consts["motion"]}, devL)
-    pi_pk0 = jax.jit(pack)(cL["pi"])
-    pi_w = put(pi_pk0, devA)
+    cW = put({"buf": carry["buf"], **{k: carry[k] for k in ("wm", "wm_avg", "opt_wm") if k in carry}, "key": wk if boot else jax.random.fold_in(carry["key"], 11), "it": carry["it"]}, devW)
+    if os.environ.get("XMIMIC_DYNAMIC_DECAY") == "1":
+        if not (unify_pair and cfg.lr_decay_fix and cfg.ens_members == 1 and cfg.layout == "AWLL"):
+            raise ValueError("Dynamic decay requires paired AWLL, a single policy and lr_decay_fix.")
+        # Pass each schedule to the device that owns it, once, before the first iteration.
+        # Multiplication by the rounded reciprocal matches XLA's division by a constant.
+        cA["lr_decay_by"] = put(np.int32(cfg.lr_decay_by), devA)
+        cL["pi_inv_span"] = put(np.float32(1.0 / max(cfg.lr_decay_len, 1)), devL)
+        cW["wm_schedule"] = put(np.array([cfg.wm_decay_at, 1.0 / max(cfg.wm_decay_len, 1)], np.float32), devW)
+    consts_L = motion_on(devL)
+    if boot:
+        pi_pk0 = put(pi_w, devL)
+    else:
+        pi_pk0 = jax.jit(pack)(cL["pi"])
+        pi_w = put(pi_pk0, devA)
     if split:
-        assert co and cfg.pi_batch % 2 == 0, "AWLL needs --critic_offload 1 and an even --pi_batch"
-        consts_L2 = put({"motion": consts["motion"]}, devL2)
-        _k0 = jax.random.fold_in(carry["key"], 7)
+        assert co and cfg.pi_rows % 2 == 0, "AWLL needs --critic_offload 1 and an even number of rollouts (--pi_batch + --pi_fall_extra)"
+        consts_L2 = motion_on(devL2)
+        _k0 = lk if boot else jax.random.fold_in(carry["key"], 7)
         if unify_pair:
-            c1 = put({"key": _k0, "it": carry["it"]}, devL)
-            c2 = put({"key": jax.random.split(_k0)[0], "it": carry["it"] + 1}, devL2)
+            first = {"key": _k0, "it": carry["it"]}
+            # c1 is donated while cL still needs its key.
+            c1 = jax.device_put(first, devL, may_alias=False) if boot else put(first, devL)
+            c2 = put(second if boot else {"key": jax.random.split(_k0)[0], "it": carry["it"] + 1}, devL2)
             pi_lead = pi_pk0
         else:
             c2 = put({"key": _k0, "it": carry["it"]}, devL2)
         pi2 = put(pi_pk0, devL2)
         msg_c2 = put({"critic": carry["critic"], "critic_b": carry["critic_b"]}, devL2)
-    warm_in = {**cA, "pi": unpack_pi(pi_w)}
+    motions = {devA: xm.motion, devL: consts_L["motion"], **({devC: consts_W["motion"]} if co else {}), **({devL2: consts_L2["motion"]} if split else {}),
+               **({devC2: consts_W2["motion"]} if crit2 else {})}  # fmt: skip
+    screened = cfg.bones_curriculum == 2 and cfg.practice_screen_enabled and xm.sim.practice is not None
+    screen = built = None
+    if screened:  # by default on every GPU that holds the motion library already
+        on = [devs[int(x)] for x in os.environ.get("XMIMIC_SCREEN_DEVS", "").split(",") if x.strip()] or [d for d in devs[: cfg.gpus] if d in motions]
+        screen_kw = {"motions": {d: motions[d] if d in motions else motion_on(d)["motion"] for d in on}, "width": int(os.environ.get("XMIMIC_SCREEN_WIDTH", "16384"))}
+        screen_in = jax.eval_shape(lambda *x: x, (*carry["avg"], carry["wm"], carry["wm_b"]), carry["env"]["practice"])
+        built = quick.pool.submit(lambda: Screen(xm, **screen_kw)) if quick else None  # its tables, while the programs load
+    warm_in = {**cA, "pi": warm_pi if boot else unpack_pi(pi_w)}
+    if "XMIMIC_PAIR_START" in os.environ:
+        print(f"[pair_start] fused={int(boot is not None)} through warm inputs {time.time() - t_c:.3f}s", flush=True)
     sched = StepCounts(cfg.utd, float(jax.device_get(cA["step_acc"])))  # the warm-up does not touch step_acc
     _amb = float(os.environ.get("XMIMIC_ARENA_MB", "0"))
-    if _amb > 0:  # TRACK LAYOUT generation 13 (before the compile and before the clock)
+    if _amb > 0:  # (before the compile and before the clock)
         print(f"XMIMIC_ARENA_MB: {', '.join(str(d_) + ': ' + _big_arena(d_, _amb) for d_ in dict.fromkeys(d_ for d_ in (devL, devL2) if d_ is not None))}", flush=True)
 
-    # TRACK LAYOUT, XMIMIC_PACK_MSGS=1: every message between GPUs travels as three flat vectors (pack3) instead of one
+    # XMIMIC_PACK_MSGS=1: every message between GPUs travels as three flat vectors (pack3) instead of one
     # copy per leaf. The programs pack their outgoing messages and unpack the incoming ones; the data is bitwise the same.
     pk_on = os.environ.get("XMIMIC_PACK_MSGS", "0") == "1"
+    # QuickStart already hashed the same sources. Reuse that digest for the message shapes.
+    aot = AOTCache.from_env(xm, cfg, source_sha256=quick.source_sha256 if quick else None)
     SA_KEYS, ride = None, False
     if pk_on:
         assert co, "XMIMIC_PACK_MSGS needs --critic_offload 1"
-        _, mw_t, ml_t, sa_t = jax.eval_shape(partial(actor, n=sched.counts[0]), consts, cA, pi_w)
-        mwm_t = jax.eval_shape(wm_learner, cW, sds(mw_t, devW))[1]
+
+        def trace_messages():
+            _, mw, ml, sa = jax.eval_shape(partial(actor, n=sched.counts[0]), consts, cA, pi_w)
+            mwm = jax.eval_shape(wm_learner, cW, sds(mw, devW))[1]
+            grads = None
+            if pair:
+                pg = pair_grads if unify_pair else follow_grads_pair
+                grads = jax.eval_shape(pg, consts_L2, c2, pi2, sds(ml, devL2), sds(mwm, devL2), msg_c2)[1:]
+            return mw, ml, sa, mwm, grads
+
+        if pair and cfg.bones_store and aot is not None and os.environ.get("XMIMIC_AOT_MESSAGE_SHAPES") == "1":
+            spec = AOTSpec("awll_messages", None, (consts, cA, pi_w, cW, c2, pi2, msg_c2, sched.counts[0]),
+                           static_argnums=(7,), target_devices=[devA, devW, devL2])
+            mw_t, ml_t, sa_t, mwm_t, grads = aot.message_shapes(spec, trace_messages)
+        else:
+            mw_t, ml_t, sa_t, mwm_t, grads = trace_messages()
         SA_KEYS = sorted(sa_t)  # leaf order of a dict
         # XMIMIC_STATS_RIDE=1: the actor's statistics (float32 scalars) ride at the end of the batch message's float32
         # vector instead of being a message of their own. MEASURED on L40S: the copy call of the separate statistics
@@ -1468,8 +1633,7 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
         else:
             un_l = make_unpack3(ml_t)
         if pair:  # one gradient message form for both learners, one critic message form (key and learning rate inside)
-            _pg = pair_grads if unify_pair else follow_grads_pair
-            _, g2_t, s2_t, crit_t = jax.eval_shape(_pg, consts_L2, c2, pi2, sds(ml_t, devL2), sds(mwm_t, devL2), msg_c2)
+            g2_t, s2_t, crit_t = grads[:3]
             un_g, un_crit = make_unpack3((g2_t, s2_t)), make_unpack3(crit_t)
         elif split:
             _a = (sds(ml_t, devL), sds(mwm_t, devL), msg_c)
@@ -1528,9 +1692,18 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
 
         if pair:
 
-            def pair_grads(consts, c_s, pi_pk, ml, mwm, mc, _f=pair_grads):
-                csn, g, st, crit = _f(consts, c_s, pi_pk, un_l(ml), un_wm(mwm), un_c(mc))
-                return csn, pack3((g, st)), (), pack3(crit)
+            if white_on:
+                wc_t = grads[3]
+                un_wc = make_unpack3(wc_t)
+
+                def pair_grads(consts, c_s, pi_pk, ml, mwm, mc, _f=pair_grads):
+                    csn, g, st, crit, wc = _f(consts, c_s, pi_pk, un_l(ml), un_wm(mwm), un_c(mc))
+                    return csn, pack3((g, st)), pack3(wc), pack3(crit)
+            else:
+
+                def pair_grads(consts, c_s, pi_pk, ml, mwm, mc, _f=pair_grads):
+                    csn, g, st, crit = _f(consts, c_s, pi_pk, un_l(ml), un_wm(mwm), un_c(mc))
+                    return csn, pack3((g, st)), (), pack3(crit)
 
             def lead_grads_pair(consts, cL, ml, mwm, mc, _f=lead_grads_pair):
                 g, st, crit = _f(consts, cL, un_l(ml), un_wm(mwm), un_c(mc))
@@ -1540,20 +1713,27 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
                 c2n, g, st, crit = _f(consts, c2, pi_pk, un_l(ml), un_wm(mwm), un_c(mc))
                 return c2n, pack3((g, st)), (), pack3(crit)
 
-            def pair_apply(cL, gp, ml, _f=pair_apply):
-                g, st = un_g(gp)
-                return _f(cL, g, st, un_l(ml))
+            if white_on:
 
-        msg_c = jax.jit(pack3)(msg_c)  # the start-up critic message in the packed form
+                def pair_apply(cL, gp, ml, wcp, _f=pair_apply):
+                    g, st = un_g(gp)
+                    return _f(cL, g, st, un_l(ml), un_wc(wcp))
+            else:
+
+                def pair_apply(cL, gp, ml, _f=pair_apply):
+                    g, st = un_g(gp)
+                    return _f(cL, g, st, un_l(ml))
+
+        msg_c = put(critic_msg, devL) if boot else jax.jit(pack3)(msg_c)
         if split:
-            msg_c2 = jax.jit(pack3)(msg_c2)
+            msg_c2 = put(critic_msg, devL2) if boot else jax.jit(pack3)(msg_c2)
     if crit2:  # (the pair form asserts the packed messages: crit_learner is the packed form here)
 
         def crit_learner_x(consts_W, cC_pk, crit, _f=crit_learner):
             out, m, st = _f(consts_W, un_cC(cC_pk), crit)
             return pack2(out), m, st
 
-    # TRACK LEARNER generation 13, XMIMIC_PACK_CARRY=<MB> (MACH, every value bit by bit the same): the policy learner's carry
+    # XMIMIC_PACK_CARRY=<MB> (MACH, every value bit by bit the same): the policy learner's carry
     # lives between the calls as (the leaves above <MB> megabytes, ONE fp32 vector with all smaller leaves) instead of one
     # buffer per leaf. MEASURED on one H200 (tools/prof_var.py --pack 1): a program call costs 6.4 us of host time per array
     # leaf, and every graph node that reads a moved buffer is written again before the launch. The policy carry has more
@@ -1571,14 +1751,14 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
             def lead_grads_pair(consts, cLp, ml, mwm, mc, _f=lead_grads_pair):
                 return _f(consts, un_cL(cLp), ml, mwm, mc)
 
-            def pair_apply(cLp, gp, ml, _f=pair_apply):
-                res = _f(un_cL(cLp), gp, ml)
+            def pair_apply(cLp, gp, ml, *rest, _f=pair_apply):
+                res = _f(un_cL(cLp), gp, ml, *rest)
                 return (pack_cL(res[0]),) + res[1:]
 
         elif pair:
 
-            def pair_apply(cLp, gp, ml, _f=pair_apply):
-                res = _f(un_cL(cLp), gp, ml)
+            def pair_apply(cLp, gp, ml, *rest, _f=pair_apply):
+                res = _f(un_cL(cLp), gp, ml, *rest)
                 return (pack_cL(res[0]),) + res[1:]
 
         else:
@@ -1607,12 +1787,22 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
 
         _nw_all, _buf_t = len(jax.tree.leaves(cW)), cW["buf"]
         cW = jax.jit(pack_cW)(cW)
-        set_buf_w = jax.jit(lambda c, buf: pack_cW({**un_cW(c), "buf": buf})).lower(cW, _buf_t).compile()
+        replace_buf = jax.jit(lambda c, buf: pack_cW({**un_cW(c), "buf": buf}))
+        get_wm = jax.jit(lambda c: un_cW(c)[wm_key])
+        if boot:
+            shape = sds(cW, devW)
+            set_buf_w = _bg_compile(replace_buf, shape, sds(_buf_t, devW), name="set_buf_w")
+            cW_wm_fn = _bg_compile(get_wm, shape, name="get_wm")
+        else:
+            set_buf_w = replace_buf.lower(cW, _buf_t).compile()
+            cW_wm_fn = get_wm.lower(cW).compile()
         cW_buf = jax.jit(lambda c: un_cW(c)["buf"])
         print(f"XMIMIC_PACK_CARRY_W={pcw_mb:g}: the world-model carry has {_nw_all} leaves, {_nw_small} of them travel in one vector of "
               f"{int(cW[1].size)} elements, {len(cW[0])} stay as they are", flush=True)
+    else:
+        cW_wm_fn = lambda c: c[wm_key]  # noqa: E731
     PK = pack3 if pk_on else (lambda t: t)
-    # TRACK LEARNER generation 19, XMIMIC_PERSIST=1 (MACH: every value bit by bit the same. The pair form with two critic
+    # XMIMIC_PERSIST=1 (MACH: every value bit by bit the same. The pair form with two critic
     # cards). WHY: jaxlib 0.7.2 writes the whole command buffer of a program again when ONE argument or result has a new
     # device address (MEASURED: 4 to 13 ms of host time per call of a gradient stage, 1.5 ms with all addresses kept), and
     # the two calls of a pass stand one after the other in front of the cards' work. And a world-model round shared its
@@ -1642,9 +1832,9 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
             def follow_grads_pair(consts, c2, pi_pk, ml, mwm, mc, last, _f=follow_grads_pair):
                 return _f(consts, c2, pi_pk, ml, mwm, mc)
 
-    # TRACK LAYOUT, XMIMIC_FLAT_CONSTS=1: the actor programs take the leaves of ``consts`` as a flat tuple. Every call of a
+    # XMIMIC_FLAT_CONSTS=1: the actor programs take the leaves of ``consts`` as a flat tuple. Every call of a
     # program flattens its arguments in Python, and the MJX model (136 leaves in nested dataclasses) costs about 4 ms per
-    # call with the GIL held (MEASURED by TRACK PROFILE). The compiled program is the same (same leaves, same order).
+    # call with the GIL held (measured). The compiled program is the same (same leaves, same order).
     flat_c = os.environ.get("XMIMIC_FLAT_CONSTS", "0") == "1"
     consts_A, actor_fn = consts, actor
     if flat_c:
@@ -1681,16 +1871,25 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
             jax.tree.flatten(consts_A)
         print(f"FLAT_CHECK actor program text (flat_consts {int(flat_c)}): nested {_h1} now {_h2}: {'identical' if _h1 == _h2 else 'DIFFERENT'} | "
               f"flatten of consts {50 * (_t1 - _t):.3f} ms per call, of the actor's consts argument {50 * (time.perf_counter() - _t1):.3f} ms", flush=True)  # fmt: skip
-    _, mw_aval, ml_aval, _ = jax.eval_shape(partial(actor, n=sched.counts[0]), consts, cA, pi_w)
-    mwm_aval = jax.eval_shape(wm_learner, cW, sds(mw_aval, devW))[1]
+    if pk_on:
+        # The unpackers already traced the producers. Only the packing changes the wire shapes.
+        mw_aval = jax.eval_shape(pack3, mw_t)
+        ml_aval = jax.eval_shape(pack3, (ml_t, sa_t) if ride else ml_t)
+        mwm_aval = jax.eval_shape(pack3, mwm_t)
+    else:
+        _, mw_aval, ml_aval, _ = jax.eval_shape(partial(actor, n=sched.counts[0]), consts, cA, pi_w)
+        mwm_aval = jax.eval_shape(wm_learner, cW, sds(mw_aval, devW))[1]
+    un_wm_b = lambda m: m["wm_b"]
+    if (cfg.bones_curriculum == 1 or screened) and pk_on:
+        getter, shape = jax.jit(lambda m: un_wm(m)["wm_b"]), sds(mwm_aval, devL)
+        un_wm_b = _bg_compile(getter, shape, name="un_wm_b") if boot else getter.lower(shape).compile()
     lopts = learner_options(cfg)
-    # TRACK LAYOUT generation 13, XMIMIC_GRAD_XLA="key:value,...": compile options of the two gradient-stage programs of the pair
+    # XMIMIC_GRAD_XLA="key:value,...": compile options of the two gradient-stage programs of the pair
     # form only (their dispatch call bounds the pair pass: 9.8 ms of host time each, MEASURED generation 10 to 12).
     _gx = dict(x.split(":", 1) for x in os.environ.get("XMIMIC_GRAD_XLA", "").split(",") if x)
     lopts_g = {"compiler_options": {**lopts.get("compiler_options", {}), **_gx}} if _gx else lopts
     if _gx:
         print(f"XMIMIC_GRAD_XLA: the gradient stages compile with {lopts_g['compiler_options']}", flush=True)
-    aot = AOTCache.from_env(xm, cfg)
     specs, jobs, jnames, jw = [], [], [], []
 
     def _add_job(nm, fn, *args, kw=None, dev=None, static_argnums=()):
@@ -1711,21 +1910,22 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     _add_job("wm", jax.jit(wm_learner, donate_argnums=(0,)), cW, sds(mw_aval, devW), kw=lopts, dev=devW)
     if pair:
         assert pk_on and os.environ.get("XMIMIC_DISPATCH_THREADS", "0") == "1" and os.environ.get("XMIMIC_SPLIT_CHECK") != "1" \
-            and os.environ.get("XMIMIC_PUT_ASYNC", "0") != "1" and int(os.environ.get("XMIMIC_ROLE_PROF", "0")) == 0, \
-            "XMIMIC_PAIR needs XMIMIC_PACK_MSGS=1 and XMIMIC_DISPATCH_THREADS=1 (no split check, no async puts, no role profile)"
+            and int(os.environ.get("XMIMIC_ROLE_PROF", "0")) == 0, \
+            "XMIMIC_PAIR needs XMIMIC_PACK_MSGS=1 and XMIMIC_DISPATCH_THREADS=1 (no split check, no role profile)"
         if unify_pair:
             la = (consts_L, c1, pi_lead, sds(ml_aval, devL), sds(mwm_aval, devL), msg_c)
             lb = (consts_L2, c2, pi2, sds(ml_aval, devL2), sds(mwm_aval, devL2), msg_c2)
             jg1 = jax.jit(pair_grads, donate_argnums=(1,))
             jg2 = jax.jit(pair_grads, donate_argnums=(1,))
+            gp_aval, crit_aval = jax.eval_shape(pack3, (g2_t, s2_t)), jax.eval_shape(pack3, crit_t)
+            wc_aval = jax.eval_shape(pack3, wc_t) if white_on else None
             if persist:
-                _, g2p_aval, _, cr2_aval = jax.eval_shape(pair_grads, *lb, None)
-                gp_aval, crit_aval = g2p_aval, cr2_aval
-                la, lb = la + (sds((gp_aval, crit_aval), devL),), lb + (sds((g2p_aval, cr2_aval), devL2),)
+                g2p_aval, cr2_aval = gp_aval, crit_aval
+                _l1_last = (gp_aval, wc_aval, crit_aval) if white_on else (gp_aval, crit_aval)
+                _l2_last = (g2p_aval, wc_aval, cr2_aval) if white_on else (g2p_aval, cr2_aval)
+                la, lb = la + (sds(_l1_last, devL),), lb + (sds(_l2_last, devL2),)
                 jg1 = jax.jit(pair_grads, donate_argnums=(1, 6), keep_unused=True)
                 jg2 = jax.jit(pair_grads, donate_argnums=(1, 6), keep_unused=True)
-            else:
-                _, gp_aval, _, crit_aval = jax.eval_shape(pair_grads, *la)
         else:
             la, lb = (consts_L, cL, sds(ml_aval, devL), sds(mwm_aval, devL), msg_c), (consts_L2, c2, pi2, sds(ml_aval, devL2), sds(mwm_aval, devL2), msg_c2)
             jg1, jg2 = jax.jit(lead_grads_pair), jax.jit(follow_grads_pair)
@@ -1744,7 +1944,8 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
         else:
             _add_job("crit1", jax.jit(crit_learner, donate_argnums=(1,)), consts_W, cC, sds(crit_aval, devC), kw=lopts, dev=devC)
         _add_job("grads2", jg2, *lb, kw=lopts_g, dev=devL2)
-        _add_job("apply", jax.jit(pair_apply), cL, sds(gp_aval, devL), sds(ml_aval, devL), kw=lopts, dev=devL)
+        _apply_args = (cL, sds(gp_aval, devL), sds(ml_aval, devL)) + ((sds(wc_aval, devL),) if white_on else ())
+        _add_job("apply", jax.jit(pair_apply, donate_argnums=(0,)) if unify_pair else jax.jit(pair_apply), *_apply_args, kw=lopts, dev=devL)
         if crit2:  # the same fit compiled for the second critic GPU (the last job of the pair form: the indices above stay)
             _add_job("crit2", jax.jit(crit_learner_x), consts_W2, sds(cC, devC2), sds(crit_aval, devC2), kw=lopts, dev=devC2)
     elif split:
@@ -1764,6 +1965,34 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
         _add_job("crit", jax.jit(crit_learner, donate_argnums=(1,)), consts_W, cC, sds(crit_aval, devC), kw=lopts, dev=devC)
     else:
         _add_job("pol", jax.jit(pol_learner, donate_argnums=(1,)), consts_L, cL, sds(ml_aval, devL), sds(mwm_aval, devL), kw=lopts, dev=devL)
+    # Append the prefit after the numbered roles. The prober, if present, must stay last.
+    if cfg.warmup_wm_batches > 0:
+
+        def _wm_pre_fn(cWp, wm_b_w, count):
+            st = un_cW(cWp) if pcw_on else cWp
+            lr_w = xm.wm_lr(xm.lr_at(jnp.float32(0.0)), jnp.int32(0), st.get("wm_schedule"))
+
+            def _step(_, cr):
+                key_n, kw = jax.random.split(cr["key"])
+                w = xm.sample_wm_batch(cr["buf"], kw)
+                tmp = {"buf": cr["buf"], "wm": cr["wm"], "wm_b": wm_b_w, "opt_wm": cr["opt_wm"]}
+                if hasattr(xm, "wm_update_presampled"):
+                    tmp, _ = xm.wm_update_presampled(tmp, w, xm._wm_targets(w, wm_b_w), lr_w)
+                else:
+                    tmp, _ = xm.wm_update(tmp, kw, lr_w)
+                nxt = {**cr, "buf": tmp["buf"], "wm": tmp["wm"], "opt_wm": tmp["opt_wm"], "key": key_n}
+                return nxt
+
+            st = jax.lax.fori_loop(0, count, _step, st)
+            wm_out = st["wm"]
+            if cfg.wm_ema > 0.0:
+                st["wm_avg"] = wm_out
+            return (pack_cW(st) if pcw_on else st), PK({"wm": pack(wm_out), "wm_b": jax.tree.map(lambda x: x + 0, wm_b_w)})
+
+        prefit = jax.jit(_wm_pre_fn, donate_argnums=(0,))
+        prefit_count = put(np.int32(cfg.warmup_wm_batches), devW)
+        prefit_idx = len(jnames)
+        _add_job("wm_prefit", prefit, cW, sds(cA["wm_b"], devW), prefit_count, dev=devW)
     if prober is not None:
         pj = prober.compile_job(jax.eval_shape(pack, avg_t0))
         jnames.append("prober")
@@ -1772,9 +2001,44 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
         else:
             jw.append(0)
             jobs.append(pj)
-    out = aot.compile_specs(specs) if aot is not None else compile_all(jobs, names=jnames, weights=jw)
     k = len(sched.counts)
-    if os.environ.get("XMIMIC_WALK_PROBE", "0") == "1":  # TRACK LAYOUT generation 12: see _WalkProbe (program numbers = the order of ``jobs``)
+    stagger = False
+    test_act_prog = None
+    if quick:
+        vector = quick.test_spec(xm)
+        ta_spec = quick.test_act_spec(xm, carry["avg"], devW) if os.environ.get("XMIMIC_TEST_ACT_AOT") == "1" else None
+        loading = quick.loading()
+        if loading is not None:
+            stagger = (
+                os.environ.get("XMIMIC_TOUCH", "0") in ("0", "1")
+                and os.environ.get("XMIMIC_ROLE_PROF", "0") == "0"
+                and prober is None
+                and os.environ.get("XMIMIC_WALK_PROBE", "0") != "1"
+                and os.environ.get("XMIMIC_SPLIT_CHECK", "0") != "1"
+            )
+            test = loading["test"](*vector.args)
+            if ta_spec is not None:
+                test_act_prog = loading["test_act"]
+            screen = quick.pool.submit(lambda: built.result().ready(loading)) if built else None
+            if stagger:
+                warm_c = loading[specs[0].name]
+                actor_c = dict(zip(sched.counts, [loading[s.name] for s in specs[1 : 1 + k]]))
+                wm_c = loading[specs[1 + k].name]
+                pol_c = crit_c = crit_c2 = fg_c = la_c = check_c = None
+            else:
+                out = [loading[s.name] for s in specs]
+        else:
+            extra_specs = [vector] + ([ta_spec] if ta_spec is not None else [])
+            programs = quick.compile(xm, [*specs, *extra_specs] + (built.result().specs(*screen_in) if built else []))
+            test = programs["test"](*vector.args)
+            if ta_spec is not None:
+                test_act_prog = programs["test_act"]
+            out = [programs[s.name] for s in specs]
+            screen = quick.pool.submit(lambda: built.result().ready(programs)) if built else None
+    else:
+        out = aot.compile_specs(specs) if aot is not None else compile_all(jobs, names=jnames, weights=jw)
+        screen, test = Screen.in_background(xm, *screen_in, **screen_kw) if screened else None, None
+    if os.environ.get("XMIMIC_WALK_PROBE", "0") == "1":  # see _WalkProbe (program numbers = the order of ``jobs``)
         import atexit
 
         out = [_WalkProbe(f, i) if callable(f) else f for i, f in enumerate(out)]
@@ -1788,17 +2052,18 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
                       f"outputs {m_.output_size_in_bytes / 1e6:.1f}, alias {m_.alias_size_in_bytes / 1e6:.1f}", flush=True)
             except Exception as e_:  # noqa: BLE001
                 print(f"WALK program {i_} memory: not available ({e_!r})"[:200], flush=True)
-    warm_c, actor_c, wm_c, pol_c = out[0], dict(zip(sched.counts, out[1 : 1 + k])), out[1 + k], out[2 + k]
-    crit_c = out[3 + k] if co else None
-    crit_c2 = out[6 + k] if crit2 else None
-    if crit2:
-        print(f"XMIMIC_CRIT_DEV={_cd}: two critic GPUs in the pair form, the critic state travels as {[int(x.size) for x in cC]} "
-              f"elements (fp32 + int bits, bf16)", flush=True)
-    if split:
-        fg_c, la_c = out[4 + k], out[5 + k]
-        check_c = out[6 + k] if os.environ.get("XMIMIC_SPLIT_CHECK") == "1" else None
+    if not stagger:
+        warm_c, actor_c, wm_c, pol_c = out[0], dict(zip(sched.counts, out[1 : 1 + k])), out[1 + k], out[2 + k]
+        crit_c = out[3 + k] if co else None
+        crit_c2 = out[6 + k] if crit2 else None
+        if crit2:
+            print(f"XMIMIC_CRIT_DEV={_cd}: two critic GPUs in the pair form, the critic state travels as {[int(x.size) for x in cC]} "
+                  f"elements (fp32 + int bits, bf16)", flush=True)
+        if split:
+            fg_c, la_c = out[4 + k], out[5 + k]
+            check_c = out[6 + k] if os.environ.get("XMIMIC_SPLIT_CHECK") == "1" else None
     if persist:
-        hold = _Holders()
+        hold = _Holders(quick.pool if boot else None)
         _h_items = (
             (("p1", pi_lead, devL),) if unify_pair else (("P", p_of(cL), devL),)
         ) + (
@@ -1809,12 +2074,14 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
         for n_, t_, d_ in _h_items:
             hold.make(n_, t_, d_)
         z_ = lambda a_, d_: jax.tree.map(lambda s_: jax.device_put(np.zeros(s_.shape, s_.dtype), d_), a_)  # noqa: E731
-        last = {1: z_((gp_aval, crit_aval), devL), 2: z_((g2p_aval, cr2_aval), devL2)}
-        m1_, m2_ = pol_c.memory_analysis(), fg_c.memory_analysis()  # the proof of (2): the outputs that take a donated buffer
-        print(f"XMIMIC_PERSIST: gradient stage 1 outputs {m1_.output_size_in_bytes / 1e6:.1f} MB, in donated buffers "
-              f"{m1_.alias_size_in_bytes / 1e6:.1f} MB, temporary {m1_.temp_size_in_bytes / 1e6:.0f} MB | stage 2 outputs "
-              f"{m2_.output_size_in_bytes / 1e6:.1f} MB, in donated buffers {m2_.alias_size_in_bytes / 1e6:.1f} MB", flush=True)
-    # TRACK LAYOUT generation 14, XMIMIC_TOUCH (MACH: no training value changes, the calls run on scratch inputs and their
+        last = {1: z_((gp_aval, wc_aval, crit_aval) if white_on else (gp_aval, crit_aval), devL),
+                2: z_((g2p_aval, wc_aval, cr2_aval) if white_on else (g2p_aval, cr2_aval), devL2)}
+        if not stagger:
+            m1_, m2_ = pol_c.memory_analysis(), fg_c.memory_analysis()  # the proof of (2): the outputs that take a donated buffer
+            print(f"XMIMIC_PERSIST: gradient stage 1 outputs {m1_.output_size_in_bytes / 1e6:.1f} MB, in donated buffers "
+                  f"{m1_.alias_size_in_bytes / 1e6:.1f} MB, temporary {m1_.temp_size_in_bytes / 1e6:.0f} MB | stage 2 outputs "
+                  f"{m2_.output_size_in_bytes / 1e6:.1f} MB, in donated buffers {m2_.alias_size_in_bytes / 1e6:.1f} MB", flush=True)
+    # XMIMIC_TOUCH (MACH: no training value changes, the calls run on scratch inputs and their
     # outputs are dropped). The FIRST call of a compiled program pays work that later calls do not pay (XLA builds the CUDA
     # graph of the program, the libraries make their handles). Upstream pays it inside the training clock, one program
     # after the other, in the first pass. XMIMIC_TOUCH=1: one thread per learner card makes the first call of that card's
@@ -1838,36 +2105,42 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
         return o_
 
     def _touch_l1():
+        p_fn = loading[specs[2 + k].name] if stagger else pol_c
+        la_fn = (loading[specs[5 + k].name] if stagger else la_c) if split else None
+        cr_fn = (loading[specs[3 + k].name] if stagger else crit_c) if co else None
         fresh = lambda t: jax.device_put(t, devL, may_alias=False) if t is cL else jax.device_put(t, devC, may_alias=False)  # noqa: E731  (a donated argument gets a device copy: no program)
         zl, zm = _zeros(ml_aval, devL), _zeros(mwm_aval, devL)
         if persist and unify_pair:
-            o_ = _touch_run("gradient stage 1", pol_c, consts_L, jax.device_put(c1, devL, may_alias=False), hold("p1", pi_lead),
+            o_ = _touch_run("gradient stage 1", p_fn, consts_L, jax.device_put(c1, devL, may_alias=False), hold("p1", pi_lead),
                             hold("l", zl), hold("m", zm), hold("c", msg_c), last[1])
-            last[1], gp, crit = (o_[1], o_[3]), o_[1], o_[3]
-            _touch_run("update stage", la_c, cL, gp, zl)
+            gp, wc, crit = o_[1], o_[2], o_[3]
+            last[1] = (gp, wc, crit) if white_on else (gp, crit)
+            _touch_run("update stage", la_fn, fresh(cL), gp, zl, *([wc] if white_on else []))
         elif persist:  # through the holders, into the buffers of the first real call
-            gp, crit = last[1] = _touch_run("gradient stage 1", pol_c, consts_L, hold("P", p_of(cL)), hold("l", zl), hold("m", zm), hold("c", msg_c), last[1])
-            _touch_run("update stage", la_c, cL, gp, zl)
+            gp, crit = last[1] = _touch_run("gradient stage 1", p_fn, consts_L, hold("P", p_of(cL)), hold("l", zl), hold("m", zm), hold("c", msg_c), last[1])
+            _touch_run("update stage", la_fn, cL, gp, zl)
         elif pair and unify_pair:
-            o_ = _touch_run("gradient stage 1", pol_c, consts_L, jax.device_put(c1, devL, may_alias=False), pi_lead, zl, zm, msg_c)
+            o_ = _touch_run("gradient stage 1", p_fn, consts_L, jax.device_put(c1, devL, may_alias=False), pi_lead, zl, zm, msg_c)
             gp, crit = o_[1], o_[3]
-            _touch_run("update stage", la_c, cL, gp, zl)
+            _touch_run("update stage", la_fn, fresh(cL), gp, zl)
         elif pair:
-            gp, crit = _touch_run("gradient stage 1", pol_c, consts_L, cL, zl, zm, msg_c)
-            _touch_run("update stage", la_c, cL, gp, zl)
+            gp, crit = _touch_run("gradient stage 1", p_fn, consts_L, cL, zl, zm, msg_c)
+            _touch_run("update stage", la_fn, cL, gp, zl)
         else:
-            crit = _touch_run("policy update", pol_c, consts_L, fresh(cL), zl, zm, msg_c)[4]
-        _touch_run("critic fit", crit_c, consts_W, cC if crit2 else fresh(cC), put(crit, devC))
+            crit = _touch_run("policy update", p_fn, consts_L, fresh(cL), zl, zm, msg_c)[4]
+        _touch_run("critic fit", cr_fn, consts_W, cC if crit2 else fresh(cC), put(crit, devC))
 
     def _touch_l2():
+        fg_fn = loading[specs[4 + k].name] if (stagger and split) else fg_c
+        cr2_fn = loading[specs[6 + k].name] if (stagger and crit2) else crit_c2
         if persist:  # (the stage donates its key chain: it gets a device copy)
-            o_ = _touch_run("gradient stage 2", fg_c, consts_L2, jax.device_put(c2, devL2, may_alias=False), hold("Q", pi2),
+            o_ = _touch_run("gradient stage 2", fg_fn, consts_L2, jax.device_put(c2, devL2, may_alias=False), hold("Q", pi2),
                             hold("L", _zeros(ml_aval, devL2)), hold("M", _zeros(mwm_aval, devL2)), hold("C", msg_c2), last[2])
-            last[2], crit = (o_[1], o_[3]), o_[3]
+            last[2], crit = ((o_[1], o_[2], o_[3]) if white_on else (o_[1], o_[3])), o_[3]
         else:
-            crit = _touch_run("gradient stage 2", fg_c, consts_L2, c2, pi2, _zeros(ml_aval, devL2), _zeros(mwm_aval, devL2), msg_c2)[3]
+            crit = _touch_run("gradient stage 2", fg_fn, consts_L2, c2, pi2, _zeros(ml_aval, devL2), _zeros(mwm_aval, devL2), msg_c2)[3]
         if crit2:
-            _touch_run("critic fit 2", crit_c2, consts_W2, put(cC, devC2), put(crit, devC2))
+            _touch_run("critic fit 2", cr2_fn, consts_W2, put(cC, devC2), put(crit, devC2))
 
     def _touch_w(cw_):
         _touch_run("world model", wm_c, cw_, _zeros(mw_aval, devW))
@@ -1905,8 +2178,10 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     avg_template = carry["avg"]
     del carry
     _setup_line(cfg, devs, time.time() - t_c, t_proc, t_c, prober, xm)
+    if "XMIMIC_PAIR_START" in os.environ:
+        print(f"[pair_start] through role setup {time.time() - t_c:.3f}s", flush=True)
 
-    trace = os.environ.get("XMIMIC_T0_TRACE") == "1"  # PROBE track: where the start-up time inside the clock goes
+    trace = os.environ.get("XMIMIC_T0_TRACE") == "1"  # where the start-up time inside the clock goes
 
     def mark(what, *xs):
         if trace:
@@ -1916,7 +2191,7 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     log = None
     if cfg.clock_prime >= 1:  # set-up work that upstream runs inside the clock: the run log and two small compiles
         t_p = time.time()
-        log = RunLog(xm, cfg, t_p, avg_template, meta, extra_cols, motion_dev=(consts_L["motion"], devL))
+        log = RunLog(xm, cfg, t_p, avg_template, meta, extra_cols, motion_dev=(consts_L["motion"], devL), test=test, test_act_prog=test_act_prog, test_act_dev=devW)
         rows_j = rows_j.lower(cA["buf"], cA["wm_b"]).compile()
         flat_j = flat_j.lower(avg_tree(cL)).compile()
         if cfg.clock_prime >= 2:  # first-call work on scratch data: Warp kernel loads and the first graph capture of the
@@ -1929,17 +2204,18 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
             del scratch
         print(f"clock prime {cfg.clock_prime}: {time.time() - t_p:.1f} s (excluded from the training clock)", flush=True)
         write_json(os.path.join(cfg.log_dir, "prime.json"), {"prime_s": time.time() - t_p, "clock_prime": cfg.clock_prime})
-    if touch_mode == 2:  # TRACK LAYOUT generation 14: the first calls of the learner programs before the clock (label PRE)
+    if touch_mode == 2:  # the first calls of the learner programs before the clock (label PRE)
         t_p2 = time.time()
         _touch_join(_touch_start(), "first calls, before the clock")
         _touch_join(_touch_start(), "second calls, before the clock")
         print(f"TOUCH prime: {time.time() - t_p2:.2f} s (excluded from the training clock, label PRE)", flush=True)
+    early.record()
     freeze_gc()
     t0 = time.time()
-    touch_ths = _touch_start() if touch_mode == 1 else None  # TRACK LAYOUT generation 14: first calls beside the warm-up collection
-    if os.environ.get("XMIMIC_LOG_BG", "0") in ("1", "2", "3") and cfg.clock_prime == 0:  # PROBE track: see _bg_compile
+    touch_ths = _touch_start() if touch_mode == 1 else None  # first calls beside the warm-up collection
+    if os.environ.get("XMIMIC_LOG_BG", "0") in ("1", "2", "3") and cfg.clock_prime == 0:  # see _bg_compile
         flat_j = _bg_compile(flat_j, sds(avg_template, devL), name="flat")
-    if os.environ.get("XMIMIC_ROWS_BG", "0") == "1" and cfg.clock_prime == 0:  # TRACK LAYOUT generation 14: the rows program too (abstract
+    if os.environ.get("XMIMIC_ROWS_BG", "0") == "1" and cfg.clock_prime == 0:  # the rows program too (abstract
         rows_j = _bg_compile(rows_j, sds(cA["buf"], devA), sds(cA["wm_b"], devA), name="rows")  # values: the warm-up donates the arrays)
         if os.environ.get("XMIMIC_LOG_BG") == "2":  # the rows program is needed right after the warm-up: compile beside it
             rows_j = _bg_compile(rows_j, sds(cA["buf"], devA), sds(cA["wm_b"], devA), name="rows")
@@ -1951,8 +2227,13 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     mark("buffer copied to the world-model card", cW if pcw_on else cW["buf"])
     rows0 = rows_j(cA["buf"], cA["wm_b"])
     mark("rows program", rows0)
-    cW, msg_wm, _ = wm_c(cW, put(rows0, devW))
-    del rows0
+    rows0_w = put(rows0, devW)
+    cW, msg_wm, _ = wm_c(cW, rows0_w)
+    if cfg.warmup_wm_batches > 0:
+        prefit = loading["wm_prefit"] if stagger else out[prefit_idx]
+        cW, msg_wm = prefit(cW, put(cA["wm_b"], devW), prefit_count)
+        print(f"AWLL warmup_wm_batches={cfg.warmup_wm_batches} done on devW", flush=True)
+    del rows0, rows0_w
     msg_wm2 = put(msg_wm, devL2) if split else None
     msg_wm = put(msg_wm, devL)
     mark("first world-model program", msg_wm)
@@ -1975,7 +2256,7 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     if touch_ths is not None:
         _touch_join(touch_ths, f"inside the clock, joined at {time.time() - t0:.3f} s")
 
-    # TRACK LAYOUT: XMIMIC_ROLE_PROF=K runs K iterations one role at a time (each program and each hand-over alone, the host
+    # XMIMIC_ROLE_PROF=K runs K iterations one role at a time (each program and each hand-over alone, the host
     # blocks after each), prints the time of every role, and then goes on with the normal pipelined loop. The serial
     # iterations are real training iterations (same programs, same messages), only without overlap. Not for scored runs.
     prof_n = int(os.environ.get("XMIMIC_ROLE_PROF", "0"))
@@ -2075,7 +2356,7 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
             sizes.update(grads=nbytes(g2))
         print("ROLE_PROF message MB: " + ", ".join(f"{k} {v / 1e6:.2f}" for k, v in sizes.items()), flush=True)
         t0 = time.time()  # the pipelined loop below gets its own clock
-    # XMIMIC_PROBER_PRELOAD=1 (TRACK LAYOUT): load every Warp module on the prober's GPU now. MEASURED on H200 (run
+    # XMIMIC_PROBER_PRELOAD=1: load every Warp module on the prober's GPU now. MEASURED on H200 (run
     # g2a_3_TPRF): the prober's first sweep loads its modules while the actor thread captures a graph, and Warp aborts with
     # "CUDA error 904: capturing stream has unjoined work". The load runs here, once, inside the training clock.
     if os.environ.get("XMIMIC_PROBER_PRELOAD", "0") == "1" and isinstance(prober, Prober):
@@ -2088,26 +2369,41 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
         except Exception as e:  # noqa: BLE001
             print(f"prober preload FAILED: {e!r}", flush=True)
     if log is None:
-        log = RunLog(xm, cfg, t0, avg_template, meta, extra_cols, motion_dev=(consts_L["motion"], devL))
+        log = RunLog(xm, cfg, t0, avg_template, meta, extra_cols, motion_dev=(consts_L["motion"], devL), test=test, test_act_prog=test_act_prog, test_act_dev=devW)
     else:
         log.t0, log.t_log = t0, time.time()
     mark("run log ready")
+    if stagger:
+        pol_c = loading[specs[2 + k].name]
+        crit_c = loading[specs[3 + k].name] if co else None
+        if split:
+            fg_c, la_c = loading[specs[4 + k].name], loading[specs[5 + k].name]
+        crit_c2 = loading[specs[6 + k].name] if crit2 else None
+        if crit2:
+            print(f"XMIMIC_CRIT_DEV={_cd}: two critic GPUs in the pair form, the critic state travels as {[int(x.size) for x in cC]} "
+                  f"elements (fp32 + int bits, bf16)", flush=True)
+        if persist:
+            m1_, m2_ = pol_c.memory_analysis(), fg_c.memory_analysis()  # the proof of (2): the outputs that take a donated buffer
+            print(f"XMIMIC_PERSIST: gradient stage 1 outputs {m1_.output_size_in_bytes / 1e6:.1f} MB, in donated buffers "
+                  f"{m1_.alias_size_in_bytes / 1e6:.1f} MB, temporary {m1_.temp_size_in_bytes / 1e6:.0f} MB | stage 2 outputs "
+                  f"{m2_.output_size_in_bytes / 1e6:.1f} MB, in donated buffers {m2_.alias_size_in_bytes / 1e6:.1f} MB", flush=True)
+        mark("learners ready")
 
     # the actor in its own thread, the only one that touches the actor's GPU (see _run_al)
     q_pi, q_msg, q_focus = queue.Queue(), queue.Queue(), queue.Queue()
     actor_state = {"cA": cA, "error": None}
     host_a = {k: [] for k in ("idle", "put_pi", "disp", "put_rows", "put_batch", "put_rest", "wait_pi", "wait_gpu")}  # actor-thread seconds per iteration
-    # XMIMIC_ACTOR_WAIT=1 (TRACK LAYOUT): after its hand-overs the actor thread waits until its program is done on the GPU
+    # XMIMIC_ACTOR_WAIT=1: after its hand-overs the actor thread waits until its program is done on the GPU
     # before it dispatches the next one. MEASURED on H200: without the wait every iteration gets new buffer addresses and
     # Warp captures its CUDA graph again in Python (one capture per iteration, inside the dispatch call).
     a_wait = int(os.environ.get("XMIMIC_ACTOR_WAIT", "0"))  # 1: block_until_ready, 2: read one scalar to the host, 3: as 1, but
     # first wait for the policy copy alone (timer wait_pi: is the actor's program late because its policy arrives late?)
-    # XMIMIC_ACTOR_HOLD=K (found by TRACK NATIVE in layout AL): the actor thread keeps the actor-side buffers of its last K
+    # XMIMIC_ACTOR_HOLD=K: the actor thread keeps the actor-side buffers of its last K
     # iterations (policy copy, messages) in a ring and drops the oldest at one fixed point of its cycle. Without it these
     # buffers are freed when their copies to the other cards end, at a random time, the allocator hands out new addresses
     # and Warp captures its CUDA graph again. No blocking, same programs and messages.
     a_hold, ring, marks = int(os.environ.get("XMIMIC_ACTOR_HOLD", "0")), [], []
-    # XMIMIC_STATS_HOST=1 (TRACK NATIVE, NATIVE_01, ported by the integrator): the statistics of an iteration are fetched to
+    # XMIMIC_STATS_HOST=1: the statistics of an iteration are fetched to
     # the host one iteration later (when they are computed) instead of living on the learner cards until the log line and
     # being stacked there by small programs. Same numbers, numpy on the host. Off with the logger thread (--log_thread 1).
     st_host, n_h = os.environ.get("XMIMIC_STATS_HOST", "0") == "1" and not bool(cfg.log_thread), [0]
@@ -2116,7 +2412,7 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     # then dispatches. MEASURED on H200 (waits 1 and 2): 41 ms per iteration = actor + policy update. INFERRED cause: the
     # copies that leave one card run one after the other in the order of their calls. With waits 1 and 2 the copy of policy
     # n is called after the copy of the critic inputs of update n+1, so it starts only when update n+1 is done.
-    # XMIMIC_RECAPTURE_EVERY=N (TRACK LAYOUT, a test of one question: is a Warp graph that was captured long ago slower
+    # XMIMIC_RECAPTURE_EVERY=N (a test of one question: is a Warp graph that was captured long ago slower
     # than a fresh one?): every N actor iterations the actor thread drops all stored Warp graphs, so the next physics call
     # captures again. Only while the prober is idle (its graphs live in the same cache).
     recap, n_recap = int(os.environ.get("XMIMIC_RECAPTURE_EVERY", "0")), [0]
@@ -2131,7 +2427,7 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
                 if caps:
                     caps.clear()
         n_recap[0] += 1
-    # XMIMIC_PUT_ASYNC=1 (TRACK LAYOUT, a test): the actor's hand-overs leave the actor thread for a helper thread, so the
+    # XMIMIC_PUT_ASYNC=1 (a test): the actor's hand-overs leave the actor thread for a helper thread, so the
     # actor thread can dispatch its next iteration at once. The helper then touches the actor's GPU (copies from it), which
     # the comment in _run_al warns about for the time of a Warp graph capture: only for runs that count the captures.
     put_async = os.environ.get("XMIMIC_PUT_ASYNC", "0") == "1"
@@ -2169,7 +2465,7 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
         else:
             n_cap = wp.ScopedCapture._xm_count
     cap0, cap0_s = n_cap[0], n_cap[1]
-    # XMIMIC_CAP_LOCK=1 (the lock of TRACK NATIVE, for roles that share the actor's card, XMIMIC_DEV_MAP=0,0,1,1): Warp
+    # XMIMIC_CAP_LOCK=1 (the lock of for roles that share the actor's card, XMIMIC_DEV_MAP=0,0,1,1): Warp
     # captures in the global mode, and a launch of another thread on the same card during a capture kills the run
     # (MEASURED: CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED). The world-model round takes this lock around its dispatches.
     # XMIMIC_CAP_LOCK=2 (generation 4): the world-model round also HOLDS the lock until its programs are done on the card.
@@ -2182,7 +2478,7 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     if os.environ.get("XMIMIC_COUNT_CAPTURES", "1") == "1":
         wp.ScopedCapture._xm_lock = cap_lock
 
-    # XMIMIC_HOST_STAGE=1 (TRACK LAYOUT, a test): the actor's hand-overs go through host memory by hand (device to numpy,
+    # XMIMIC_HOST_STAGE=1 (a test): the actor's hand-overs go through host memory by hand (device to numpy,
     # numpy to the other GPU) instead of a device-to-device copy call.
     stage = os.environ.get("XMIMIC_HOST_STAGE", "0") == "1"
 
@@ -2192,10 +2488,28 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     def hand_over(mw, ml, sA):
         return (send(mw, devW), send(ml, devL), send(sA, devL)) + ((send(ml, devL2),) if split else ())
 
+    get_cpu = getattr(os, "sched_getcpu", lambda: -1)
+    core_log = {k: [] for k in ("main", "actor", "wm", "critic", "learner2")}
+    core_n = {k: 0 for k in core_log}
+
+    def note_core(name):
+        n = core_n[name]
+        core_n[name] = n + 1
+        if (n & 255) == 0:
+            c_ = get_cpu()
+            if not core_log[name] or core_log[name][-1] != c_:
+                core_log[name].append(c_)
+
     def actor_loop():
+        # Both iterations of a pair receive the very same immutable policy.
+        # The actor donates its state, never the policy. Keep one copy on its GPU.
+        share_pi = pair and os.getenv("XMIMIC_ACTOR_SHARE_PI") == "1"
+        previous, pi_dev = None, None
         pca = time.perf_counter
+        note_core("actor")
         try:
             while True:
+                note_core("actor")
                 a0 = pca()
                 pi_in = q_pi.get()
                 if pi_in is None:
@@ -2203,7 +2517,10 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
                 a1 = pca()
                 while not q_focus.empty():
                     actor_state["cA"] = set_focus(actor_state["cA"], q_focus.get())
-                pi_dev = put(pi_in, devA)
+                if not share_pi or pi_in is not previous:
+                    pi_dev = put(pi_in, devA)
+                    if share_pi:
+                        previous = pi_in
                 if a_wait == 4:
                     aw = pca()
                     jax.block_until_ready(actor_state["cA"]["it"])
@@ -2259,7 +2576,7 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     pc = time.perf_counter
     prev_sL, n_mismatch = None, 0.0
     crit_msg, sC = None, {"v": put(np.zeros((), np.float32), devL)}  # (never the default device: that is the actor's GPU)
-    lt = bool(cfg.log_thread)  # PROBE track: the log interval's work in its own thread
+    lt = bool(cfg.log_thread)  # the log interval's work in its own thread
     q_log, lt_state = queue.Queue(), {"stop": False, "error": None, "n_mismatch": 0.0}
 
     def log_loop():
@@ -2285,7 +2602,7 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     if lt:
         th_log.start()
 
-    # TRACK LAYOUT, XMIMIC_DISPATCH_THREADS=1: every GPU gets its dispatches from its own host thread. A dispatch walks the
+    # XMIMIC_DISPATCH_THREADS=1: every GPU gets its dispatches from its own host thread. A dispatch walks the
     # whole compiled program on the host (measured: 12 to 18 ms for the policy update, 6 to 11 ms for the world-model and
     # critic programs), and with all of them on the main thread the host bounds the iteration. The programs, the messages
     # and their order are unchanged: the world-model GPU's round of iteration i (world-model updates on the actor's rows
@@ -2316,6 +2633,7 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     def w_round_(msg_w, crit_msg, cx=0):
         """World-model GPU, one iteration: the world-model updates on the replica with the actor's rows, then the critic
         phase of the previous policy update. Returns the messages for the policy learners."""
+        note_core("wm")
         w0, wc0 = pc(), time.thread_time()
         stW["cW"], msg_wm_new, sW = wm_c(stW["cW"], msg_w)
         w1 = pc()
@@ -2361,6 +2679,7 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
 
     def wm_only(msg_w, send):
         """XMIMIC_PERSIST (6): one world-model round alone. Only the second round of a pass sends its world model."""
+        note_core("wm")
         w0 = pc()
         stW["cW"], m_, sW = wm_c(stW["cW"], msg_w)
         w1 = pc()
@@ -2373,6 +2692,7 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
         """XMIMIC_PERSIST (5): one critic fit in the critic's own thread (cx 0: of a pass's first update on devC, its critic
         goes to the learners. cx 1: of its second update on devC2). The calls of w_round_ with two critic cards. The statistics
         stay on the fit's card when the host fetches them (a copy of a small array waits for the fit)."""
+        note_core("critic")
         c0 = pc()
         c_fn, c_w, d_at, d_to = (crit_c2, consts_W2, devC2, devC) if cx else (crit_c, consts_W, devC, devC2)
         cC_n, msg_c_new, sC_new = c_fn(c_w, put(stW["cC"], d_at), *crit_msg)
@@ -2385,11 +2705,12 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
 
     def l2_round(pi2, msg_l2, msg_wm2, msg_c2):
         """Policy learner 2, one iteration: its gradient stage, the gradient sent to learner 1."""
+        note_core("learner2")
         l0, lc0 = pc(), time.thread_time()
         if persist:
             wait_done(last[2])  # (4)
             st2["c2"], g2, s2, crit2 = fg_c(consts_L2, st2["c2"], hold("Q", pi2), hold("L", msg_l2), hold("M", msg_wm2), hold("C", msg_c2), last[2])
-            last[2], st2["n"] = (g2, crit2), st2.get("n", 0) + 1
+            last[2], st2["n"] = ((g2, s2, crit2) if white_on else (g2, crit2)), st2.get("n", 0) + 1
             if os.environ.get("XMIMIC_PAIR_AHEAD", "0") == "1":  # a first poll now (see XMIMIC_PAIR_AHEAD below)
                 getattr(jax.tree.leaves(g2)[0], "is_ready", bool)()
             crit2 = hold("K%d" % (st2["n"] & 1), crit2)  # (3): two holders in turn, the fit of the last pass still reads the other one
@@ -2399,13 +2720,13 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
         if p_prof:
             jax.block_until_ready(g2)
         l2_ = pc()
-        out2 = put((g2, s2), devL), crit2
+        out2 = put((g2, () if white_on else s2), devL), crit2
         for k_, v_ in zip(host_2, (l1 - l0, l2_ - l1, pc() - l2_, lc1 - lc0)):
             host_2[k_].append(v_)
         return out2
 
-    # TRACK LAYOUT tests of one question: do stable buffer addresses on the learner cards shorten the learner dispatch
-    # (TRACK PROFILE counted 596 re-recordings of cuBLAS calls per iteration)?
+    # tests of one question: do stable buffer addresses on the learner cards shorten the learner dispatch
+    # (we counted 596 re-recordings of cuBLAS calls per iteration)?
     # XMIMIC_RUNAHEAD=0: the main thread waits for policy update n (not n-1) before it dispatches update n+1.
     # XMIMIC_LEARNER_HOLD=K: the main thread keeps the policy card's messages and outputs of the last K iterations and
     # drops the oldest at one fixed point. XMIMIC_WM_FIRST=1: the world-model card sends the world model before the
@@ -2421,7 +2742,7 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     exW = concurrent.futures.ThreadPoolExecutor(1) if thr else None
     exL2 = concurrent.futures.ThreadPoolExecutor(1) if thr and split else None
     exC, fC = concurrent.futures.ThreadPoolExecutor(1) if persist else None, None  # (5): fC = the fit of the last pass's second update
-    # TRACK LEARNER generation 20, XMIMIC_PAIR_AHEAD=1 (MACH: the same programs on the same inputs in the same order. With
+    # XMIMIC_PAIR_AHEAD=1 (MACH: the same programs on the same inputs in the same order. With
     # XMIMIC_PERSIST=1 and XMIMIC_STATS_HOST=1). WHY: at the end of a pass the main thread waited until learner 1's card was
     # idle (the run-ahead limit) and then read the last pass's statistics, and only then dispatched the next gradient stage
     # (holders + 1.5 ms). MEASURED on four L40S: the card that bounds the pass (gradient stage, update, critic fit, update)
@@ -2431,8 +2752,47 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
     ahead = bool(persist) and st_host and os.environ.get("XMIMIC_PAIR_AHEAD", "0") == "1"
     if ahead:
         print("XMIMIC_PAIR_AHEAD=1: the next gradient stage is dispatched behind the last update, the statistics are read behind it", flush=True)
+    bc_on = cfg.bones_curriculum == 1 or screened
+    bc_state = {"t1": False, "last_screen": -1e9, "screen": None, "screen_it": -1, "due": ""}
+    real_iters = set(cfg.real_passes())
+    bc_np = None
+    scr_devs, scr_width, motion_by_dev = None, int(os.environ.get("XMIMIC_SCREEN_WIDTH", "16384")), None
+    if cfg.bones_curriculum == 1:
+        bclip = np.asarray(xm.motion.bin_clip)
+        bc_np = {
+            "bin_clip": bclip,
+            "bin_start": np.asarray(xm.motion.bin_start),
+            "clip_start": np.asarray(xm.motion.clip_start),
+            "clip_end": np.asarray(xm.motion.clip_end),
+            "first_bin": np.flatnonzero(np.diff(bclip, prepend=-1)),
+        }
+        motion_by_dev = {devA.id: xm.motion, devL.id: consts_L["motion"]}
+        if co:
+            motion_by_dev.setdefault(devC.id, consts_W["motion"])
+        if split:
+            motion_by_dev.setdefault(devL2.id, consts_L2["motion"])
+        if crit2:
+            motion_by_dev.setdefault(devC2.id, consts_W2["motion"])
+        _sd = os.environ.get("XMIMIC_SCREEN_DEVS", "").strip()
+        scr_devs = [devs[int(x)] for x in _sd.split(",") if x != ""] if _sd else [d for d in devs[: cfg.gpus] if d.id in motion_by_dev]
+    n_pass = 2 if pair else 1
     while it < cfg.iterations and not stop:
+        note_core("main")
         t1 = pc()
+        do_screen_pass = False
+        deferred_pi = None
+        if bc_on and not stop and (it + n_pass < cfg.iterations) and ((it + n_pass) % cfg.log_every == 0 or (it // cfg.log_every != (it + n_pass) // cfg.log_every)):
+            elapsed_bc = time.time() - t0
+            if cfg.bones_curriculum == 2:
+                bc_state["due"] = cfg.screen_due(it + n_pass, elapsed_bc, bc_state["last_screen"], bc_state["screen_it"])
+                do_screen_pass = bool(bc_state["due"])
+            else:
+                ret_bc = float(getattr(log, "last_sim_r", float("nan")))
+                if not bc_state["t1"] and elapsed_bc >= cfg.review_min_sec and ((ret_bc == ret_bc and ret_bc >= cfg.review_start_ret) or elapsed_bc >= cfg.review_start_sec):
+                    bc_state["t1"] = True
+                    print(f"[curriculum] t1 triggered at t={elapsed_bc:.1f}s it={it} sim_r={ret_bc:.3f}", flush=True)
+                if bc_state["t1"] and (elapsed_bc - bc_state["last_screen"]) >= cfg.screen_every_sec:
+                    do_screen_pass = True
         if pair:  # ONE PASS = ONE PAIR: the updates it and it+1 on the batches msg_l (learner 1) and msg_lb (learner 2)
             if persist:  # (6): both world-model rounds of the pass (rows of batch k, then of batch k+1)
                 fW, fWb = exW.submit(wm_only, msg_w, False), exW.submit(wm_only, msg_wb, True)
@@ -2443,13 +2803,13 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
             gc0 = time.thread_time()
             if persist and unify_pair:  # learner 1: unified pair_grads, every buffer at its old address
                 wait_done(last[1])  # (4)
-                c1, gp1, _, crit_a = pol_c(consts_L, c1, hold("p1", pi_lead), hold("l", msg_l), hold("m", msg_wm), hold("c", msg_c), last[1])
-                last[1] = (gp1, crit_a)
+                c1, gp1, wc1, crit_a = pol_c(consts_L, c1, hold("p1", pi_lead), hold("l", msg_l), hold("m", msg_wm), hold("c", msg_c), last[1])
+                last[1] = (gp1, wc1, crit_a) if white_on else (gp1, crit_a)
             elif persist:  # learner 1: gradient of update it, every buffer at its old address
                 wait_done(last[1])  # (4)
                 gp1, crit_a = last[1] = pol_c(consts_L, hold("P", p_of(cL)), hold("l", msg_l), hold("m", msg_wm), hold("c", msg_c), last[1])
             elif unify_pair:
-                c1, gp1, _, crit_a = pol_c(consts_L, c1, pi_lead, msg_l, msg_wm, msg_c)
+                c1, gp1, wc1, crit_a = pol_c(consts_L, c1, pi_lead, msg_l, msg_wm, msg_c)
             else:
                 gp1, crit_a = pol_c(consts_L, cL, msg_l, msg_wm, msg_c)  # learner 1: gradient of update it
             host_p["grad_cpu"].append(time.thread_time() - gc0)
@@ -2464,8 +2824,10 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
             else:
                 fWb = exW.submit(w_round, msg_wb, (put(crit_a, devC),))  # rows of batch k+1, critic phase of update it
             p3 = pc()
-            cL, pi_a, avg_a, sLa = la_c(cL, gp1, msg_l)[:4]  # update it
-            avg_state_a = avg_tree(cL)  # retain the first update's full-precision checkpoint state
+            cL, pi_a, avg_a, sLa = la_c(cL, gp1, msg_l, *([wc1] if white_on else []))[:4]  # update it
+            _need_a = ((it + 1) % cfg.log_every == 0 or (it + 1) >= cfg.iterations or stop or (cfg.max_minutes > 0)
+                       or (cfg.ckpt_every > 0 and (it + 1) % cfg.ckpt_every == 0))
+            avg_state_a = (jax.tree.map(jnp.copy, avg_tree(cL)) if (unify_pair and not pc_on) else avg_tree(cL)) if _need_a else None
             p4 = pc()
             if ahead:
                 getattr(jax.tree.leaves(last[1])[0], "is_ready", bool)()  # a first poll now: wait_done of the next pass then stands behind this stage only
@@ -2474,19 +2836,23 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
                 n_h[0] = len(acc)
             g2_d, crit_b = f2.result()
             p5 = pc()
-            o2_ = la_c(cL, g2_d[0], msg_lb)  # update it+1 (its gradient is one update old, or at the predicted policy)
+            o2_ = la_c(cL, g2_d[0], msg_lb, *([wc1] if white_on else []))  # update it+1 (its gradient is one update old, or at the predicted policy)
             cL, pi_new, avg_new, sL = o2_[:4]
             if unify_pair:
-                pi_lead = pi_new
+                pi_lead = o2_[4] if cfg.pi_excursion else pi_new
             p6 = pc()
             if p_prof:
                 jax.block_until_ready(pi_new)
             p7 = pc()
-            pi2 = put(o2_[4] if lwp > 0 else pi_new, devL2)
+            follow = o2_[5] if cfg.pi_excursion else (o2_[4] if lwp > 0 else pi_new)
+            pi2 = put(follow, devL2)
             t2 = pc()
             if it + 2 < cfg.iterations and not stop:
-                q_pi.put(pi_new)  # the next two actor iterations act with this pair's policy
-                q_pi.put(pi_new)
+                if do_screen_pass:
+                    deferred_pi = pi_new
+                else:
+                    q_pi.put(pi_new)  # the next two actor iterations act with this pair's policy
+                    q_pi.put(pi_new)
             if persist:
                 (_, _, sWa), out_ca = fW.result(), (fC.result() if fC is not None else None)
                 p8 = pc()
@@ -2508,13 +2874,19 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
             res_b = q_msg.get() if res is not None else None  # actor iteration it+1
             if res is None or res_b is None:
                 raise actor_state["error"]
+            if put_async:
+                res, res_b = res.result(), res_b.result()
             sAa = res[1][0][-len(SA_KEYS) :] if ride else res[2]
             sA = res_b[1][0][-len(SA_KEYS) :] if ride else res_b[2]
             msg_w, msg_l = res[:2]
             msg_wb, msg_lb, msg_l2b = res_b[0], res_b[1], res_b[3]
             t4 = pc()
             msg_wm, msg_wm2 = msg_wm_n, msg_wm2_n
-            halves = ((sAa, sWa, sLa, sCa, avg_a, avg_state_a), (sA, sW, sL, sC, avg_new, avg_tree(cL)))
+            _need_b = ((it + 2) % cfg.log_every == 0 or (it + 2) >= cfg.iterations or stop or (cfg.max_minutes > 0)
+                       or (cfg.ckpt_every > 0 and (it + 2) % cfg.ckpt_every == 0))
+            halves = ((sAa, sWa, sLa, sCa, avg_a, avg_state_a), (sA, sW, sL, sC, avg_new, avg_tree(cL) if _need_b else None))
+            if it + 1 == cfg.iterations:  # Both gradients ran, but only the first update belongs to this run.
+                halves = halves[:1]
         else:
             if thr:
                 fW = exW.submit(w_round, msg_w, crit_msg)
@@ -2535,7 +2907,10 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
             if a_lag:  # XMIMIC_ACTOR_LAG=1: the actor acts with the policy of the update BEFORE this one (one update staler)
                 pi_new, pi_lag = pi_lag, pi_new
             if thr and it + 1 < cfg.iterations and not stop:
-                q_pi.put(pi_new)  # at once: the actor thread goes on while this thread finishes the iteration's hand-overs
+                if do_screen_pass:
+                    deferred_pi = pi_new
+                else:
+                    q_pi.put(pi_new)  # at once: the actor thread goes on while this thread finishes the iteration's hand-overs
             # world-model updates on the replica with actor iteration it-1's rows, and the critic phase of policy update it-1
             msg_wm_n, msg_wm2_n, sW, out_c = fW.result() if thr else w_round(msg_w, crit_msg)
             if out_c is not None:
@@ -2551,7 +2926,10 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
                 crit_msg = put((crit_new, crit_new2) if split else (crit_new,), devC)
             t3 = pc()
             if not thr and it + 1 < cfg.iterations and not stop:
-                q_pi.put(pi_new)  # actor iteration it+1 acts with this update's policy (copied to its GPU by the actor thread)
+                if do_screen_pass:
+                    deferred_pi = pi_new
+                else:
+                    q_pi.put(pi_new)  # actor iteration it+1 acts with this update's policy (copied to its GPU by the actor thread)
             res = q_msg.get()  # actor iteration it
             if res is None:
                 raise actor_state["error"]
@@ -2595,6 +2973,90 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
                 log.submitted(it, pending[1])
                 n_mismatch = n_mismatch + (float(np.sum(pending[1]["n_mismatch"])) if st_host else jnp.sum(pending[1]["n_mismatch"]))
                 acc, n_h[0] = [], 0
+        if do_screen_pass and not stop:
+            # Flush pending log/checkpoint save before pausing for screen so due checkpoints/stop checks are never delayed.
+            if pending is not None:
+                if log.add(*pending[:3], extra=pending[3]) >= cfg.max_minutes > 0:
+                    print(f"time budget {cfg.max_minutes} min reached at it {pending[0]}", flush=True)
+                    stop = True
+                pending = None
+            if not stop:
+                # All actor iterations already queued in q_pi have been dispatched (q_msg drained); wait for every card to go idle
+                # before running the sharded screen and refreshing rev_* on devA (fC.result() is idempotent for the next pass).
+                jax.block_until_ready(actor_state["cA"]["it"])
+                if pair and fC is not None:
+                    fC.result()
+                if persist:
+                    wait_done(last[1])
+                    wait_done(last[2])
+                jax.block_until_ready(sL["pi"])
+                if cfg.bones_curriculum == 1 and bc_state["screen"] is None:
+                    import sys
+                    from .single_gpu import _load_screen_cls
+
+                    ScreenCls, sp = _load_screen_cls(cfg.wm_screen_path)
+                    smod = sys.modules[ScreenCls.__module__]
+                    print(f"[curriculum] loading sharded Screen from {sp} on {len(scr_devs)} GPUs "
+                          f"(width={scr_width}/GPU, reusing resident motion)", flush=True)
+                    scr = object.__new__(ScreenCls)
+                    scr.mdp, scr.cfg, scr.ref = xm.mdp, cfg, xm.ref
+                    cs_scr, ce_scr = bc_np["clip_start"], bc_np["clip_end"]
+                    scr.mirror_copy = (np.zeros((0,), np.int32), np.zeros((0,), np.int32))
+                    sym_tag = ""
+                    if cfg.pi_sym and cfg.wm_sym and os.environ.get("XMIMIC_SCREEN_SYM", "1") != "0" and hasattr(smod, "canonical_clips"):
+                        keep_s, dst_b, src_b = smod.canonical_clips(xm.motion.names, cs_scr, ce_scr, bc_np["bin_clip"])
+                        cs_scr, ce_scr = cs_scr[keep_s], ce_scr[keep_s]
+                        scr.mirror_copy = (dst_b, src_b)
+                        sym_tag = f" sym_halved={int(keep_s.sum())}/{len(keep_s)}"
+                    win = smod.windows(cs_scr, ce_scr, 500, 100)
+                    win = win[np.argsort(win[:, 0] - win[:, 1], kind="stable")]
+                    scr.shards = [
+                        (motion_by_dev[d.id] if d.id in motion_by_dev else jax.device_put(xm.motion, d),
+                         jax.device_put(smod.queues(win[i :: len(scr_devs)], min(scr_width, -(-len(win) // len(scr_devs)))), d))
+                        for i, d in enumerate(scr_devs)
+                    ]
+                    if sym_tag:
+                        print(f"[curriculum] Screen{sym_tag}", flush=True)
+                    nominal = np.zeros(xm.layout.dim, np.float32)
+                    nominal[xm.layout.friction] = 1.0
+                    scr.xi_n = xm.layout.normalize(nominal)
+                    scr._pass = jax.jit(scr._play)
+                    bc_state["screen"] = scr
+                wm_cur, wm_b_cur = cW_wm_fn(stW["cW"]), un_wm_b(msg_wm)
+                if cfg.bones_curriculum == 2:
+                    t_s, due, scr = time.time(), bc_state["due"], screen.result()
+                    jax.block_until_ready((avg_state_h[0], avg_state_h[1], wm_cur, wm_b_cur))
+                    env_a = actor_state["cA"]["env"]
+                    actor_state["cA"]["env"] = {**env_a, "practice": scr.book(env_a["practice"], (*avg_state_h, wm_cur, wm_b_cur), due)}
+                    print(f"[screen] t={t_s - t0:.1f}s it={it} {due} falls={scr.falls} dt={time.time() - t_s:.2f}s", flush=True)
+                    if it in real_iters:
+                        t_r = time.time()
+                        real_sc = scr.real_scores()
+                        real = scr.real.book(avg_state_h, real_sc, played=scr.played)
+                        env_a = actor_state["cA"]["env"]
+                        extra_real = jax.device_put(real, devA)
+                        actor_state["cA"]["env"] = {**env_a, "practice": {**env_a["practice"], **extra_real}}
+                        print(f"[real] t={t_r - t0:.1f}s it={it} {scr.real.report} dt={time.time() - t_r:.2f}s", flush=True)
+                        _k_ov = min(5184, len(scr.own))
+                        _top_h = set(scr.own[np.argsort(-scr.high[scr.own], kind="stable")[:_k_ov]].tolist())
+                        _top_r = set(scr.own[np.argsort(-scr.rank_high[scr.own], kind="stable")[:_k_ov]].tolist())
+                        _fell_k = int(scr.real.fell.sum())
+                        _close_k = int((~scr.real.fell & (scr.real.margin > 0.7)).sum())
+                        _played_k = int(scr.real.played.sum())
+                        print(f"[real_rank] it={it} mode={scr.rank_mode()} top{_k_ov}_overlap={len(_top_h & _top_r)}/{_k_ov} "
+                              f"played={_played_k} fell={_fell_k} close={_close_k}", flush=True)
+                else:
+                    actor_state["cA"]["env"] = _bones_screen_update(
+                        bc_state["screen"], cfg, actor_state["cA"]["env"], devA, avg_state_h, wm_cur, wm_b_cur,
+                        bc_np, time.time() - t0, it,
+                    )
+                bc_state["screen_it"] = it
+                if bc_state["due"] != "watch":
+                    bc_state["last_screen"] = time.time() - t0
+                if deferred_pi is not None:
+                    q_pi.put(deferred_pi)
+                    if pair:
+                        q_pi.put(deferred_pi)
         t5 = pc()
         if strict:  # the policy learner has finished THIS iteration
             jax.block_until_ready(sL["pi"])
@@ -2643,6 +3105,15 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
                 f"{k} {1e3 * float(np.median(v[len(v) // 4:])):.2f} / {1e3 * float(np.mean(v[len(v) // 4:])):.2f}" for k, v in h_.items() if v), flush=True)
     print("actor-thread ms per iteration (median / mean): " + ", ".join(
         f"{k} {1e3 * float(np.median(v)):.2f} / {1e3 * float(np.mean(v)):.2f}" for k, v in host_a.items() if v), flush=True)
+    note_core("main")
+    print("thread CPU cores (sampled every 256 calls): " + ", ".join(
+        f"{k}={v}" for k, v in core_log.items() if v), flush=True)
+    if pair and os.getenv("XMIMIC_PHASE_LOG") == "1":
+        # Write existing timers after training. No extra synchronization inside the loop.
+        timers = {"actor": host_a, "main": host, "pair": host_p, "learner2": host_2, "model": host_w}
+        samples = {f"{name}_{key}": np.asarray(values, np.float64) for name, group in timers.items()
+                   for key, values in group.items() if values}
+        np.savez(os.path.join(cfg.log_dir, "phase_times.npz"), **samples)
     if os.environ.get("XMIMIC_CHECK_REPLICA") == "1":  # the replica must equal the actor's buffer except the last rows
         bA, bW, n_last = jax.device_get(cA["buf"]), jax.device_get(cW_buf(cW) if pcw_on else cW["buf"]), int(jax.device_get(msg_w["n"]))
         T = bA["s"].shape[0]
@@ -2652,3 +3123,18 @@ def _run_awl(cfg, xm, consts, carry, devs, prober, hand_off, set_focus, meta, ex
         ok = not bad and (int(bW["ptr"]) + n_last) % T == int(bA["ptr"])
         print(f"replica check: actor ptr {int(bA['ptr'])} size {int(bA['size'])}, replica ptr {int(bW['ptr'])} size "
               f"{int(bW['size'])}, last n {n_last}: {'replica == actor buffer' if ok else 'MISMATCH ' + str(bad)}", flush=True)
+    if os.environ.get("XMIMIC_DUMP_WM") == "1":
+        # Do not transfer the replay buffer or optimizer state to the host.
+        cW_un = un_cW(cW) if pcw_on else cW
+        if pk_on and not (cfg.bones_curriculum == 1 or screened):
+            wm_b_fin = un_wm(jax.device_get(msg_wm))["wm_b"]
+        else:
+            wm_b_fin = jax.device_get(un_wm_b(msg_wm))
+        wm_path = os.path.join(cfg.log_dir, "wm_final.npz")
+        dump_wm_state(
+            wm_path, cW_un["wm"], cW_un.get("wm_avg"), wm_b_fin,
+            {"iteration": int(it), "layout": cfg.layout, "wm_ema": float(cfg.wm_ema), "args": meta},
+        )
+        print(f"[wm_dump] saved {wm_path} (it={it}, has_avg={'wm_avg' in cW_un})", flush=True)
+    if quick:
+        quick.plan()

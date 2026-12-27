@@ -3,7 +3,7 @@ __pycache__/
 .venv/
 data/
 runs/
-assets/g1/assets/
+assets/g1/assets/meshes/
 native/bin/
 native/xmk_step.inc
 .DS_Store

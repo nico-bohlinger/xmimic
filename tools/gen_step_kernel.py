@@ -1,6 +1,6 @@
-"""Generate native/xmk_step.inc: the CUDA C text of the per-row step kernels of the policy update (TRACK LEARNER).
+"""Generate native/xmk_step.inc: the CUDA C text of the per-row step kernels of the policy update.
 
-    python3 -I tools/gen_step_kernel.py            write native/xmk_step.inc
+    python3 -I tools/gen_step_kernel.py            write native/xmk_step.inc and native/chain_step.cuh
     python3 -I tools/gen_step_kernel.py --check    also run the same generated statements as Python (float64) against a
                                                    plain transcription of the reference functions and against finite
                                                    differences (pure Python, no JAX, no GPU)
@@ -525,6 +525,94 @@ def c_text():
     return "\n".join(L) + "\n", consts_std + consts_sd, stats
 
 
+def chain_text():
+    """The step inside the imagined chain (xmimic/chain.py): the strapdown pair of xm_step_sd, which takes the bf16 matrix products as they are and writes
+    what the next one reads. Forward (xmc_step): Y = product U + bias, the normalized observation O goes into the policy's next inputs behind the shifted
+    history. Backward (xmc_step_bwd): the cotangents of the three outputs are clipped by the row's scale (fast._gclip) while they are read."""
+    _, F, Bk, FJ, BJ, core_in, _ = gen("c", strapdown=True)
+    t, outs = build(strapdown=True)  # the same tape again
+    WF, WB, WFJ, WBJ, wm_core_in = gen_wm("c", strapdown=True)
+    L, TB = [], 64
+    _emit_pair(L, "_sd", "_SD", F, Bk, FJ, BJ, core_in, WF, WB, WFJ, WBJ, wm_core_in, False, TB)
+    text = "\n".join(L)
+    fwd, bwd = text[: text.index('extern "C" __global__ void xm_step_sd_bwd')], text[text.index('extern "C" __global__ void xm_step_sd_bwd') : text.index('extern "C" __global__ void xm_step_wm_sd_fwd')]
+
+    def change(s, *pairs):
+        for old, new in pairs:
+            assert re.search(old, s), old
+            s = re.sub(old, new, s)
+        return s
+
+    lanes, ptr = len(F), lambda t, names: ", ".join(f"{t}* __restrict__ {x}" for x in names.split())  # noqa: E731
+    tail = "int B, int k, int last, float most) {"
+    all_steps = lambda n, w: (rf"= {n} \+ \(size_t\)row \* {w};", f"= {n} + ((size_t)k * B + row) * {w};")  # noqa: E731
+    y = ((r"const float\* pY = Y \+ \(size_t\)row \* 70;", "const u16* pY = U + (size_t)row * 72;"), (r"pY\[([^\]]*)\]", r"(bf2f(pY[\1]) + BIAS[\1])"))
+    fwd = change(fwd, (r"void xm_step_sd_fwd\(.*", f"void xmc_step({ptr('const float', 'X')}, {ptr('const u16', 'U')}, {ptr('const float', 'BIAS A RR NZ_ DQ0 C Z')}, {ptr('const u16', 'ZH')}, SEE(const float* __restrict__ GOAL) "
+                                                f"{ptr('float', 'X1')}, {ptr('u16', 'ZH1')}, {ptr('float', 'FT')}, {tail}"), *y,
+                 all_steps("RR", 9), (r"= NZ \+ \(size_t\)row \* 99;", "= NZ_ + ((size_t)k * B + row) * 99;"),
+                 (r"float\* qO = O \+ \(size_t\)row \* 99;", "u16* qO = ZH1 + (size_t)row * ND + NZ + (HIST - 1) * NO;"), (r"(qO\[[^\]]*\]) = (.*);", r"\1 = f2bf(\2);"))
+    # after the blocks of the lanes and of the joints one block per row: the encoder's output of the next step, the history without its oldest observation, zeros
+    head = f"  const int NCB = (B + blockDim.x - 1) / blockDim.x;\n"
+    assert head in fwd
+    fwd = fwd.replace(head, head + f"""  const int first = {lanes} * NCB + (B + 1) / 2;
+  if (blockIdx.x >= first) {{
+    const size_t row = blockIdx.x - first;
+    if (row >= B) return;
+    const int t = threadIdx.x;
+    u16* zh = ZH1 + row * ND;
+    const auto z = read<NZ, 64>(Z + ((size_t)(k + (last ? 0 : 1)) * B + row) * NZ, t);
+    const auto old = read<(HIST - 1) * NO, 64>(ZH + row * ND + NZ + NO, t);
+    each(z, t, [&](int i, int, float v) {{ zh[i] = f2bf(v); }});
+    each(old, t, [&](int i, int, u16 v) {{ zh[NZ + i] = v; }});
+    zeros<ND - NZ - NH - NS, 64>(zh + NZ + NH + NS, t);
+    return;
+  }}
+""")
+    # with the body coordinates the warp of the joints goes on: every thread works out the root's part of the newest observation, then native/see.cuh
+    raw = lambda k: t.ops[t.ops[outs["O"][k].i][1]][1]  # noqa: E731    the observation with its noise: O = (raw - mean) / std
+    assert all(t.ops[raw(k)][0] == "add" and t.ops[t.ops[raw(k)][2]] == ("in", "NZ", k) for k in range(2 * J + 6))
+    root = Emit(t, "c", False).forward(need={raw(2 * J + k) for k in range(6)})
+    root = "\n".join("      " + x for x in change("\n".join(root), y[1]).split("\n"))
+    guard, end = "    if (row >= B || j >= 29) return;\n", "    qX1[47 + j] = "
+    assert fwd.count(guard) == 1 and fwd.count(end) == 1
+    a, b = fwd.split(guard)
+    b, c = b.split(end)
+    line, c = c.split("\n", 1)
+    w, up = (", ".join(f"{sign}t{raw(2 * J + i + k)}" for k in range(3)) for i, sign in ((0, ""), (3, "-")))
+    fwd = f'''{a}#if NS
+    if (row >= B) return;
+    float see_q = 0, see_qd = 0;
+    if (j < 29)
+#else
+{guard}#endif
+    {{
+{b}{end}{line}
+#if NS
+    see_q = t{raw(0)} + pC[{C_DQ} + j]; see_qd = t{raw(J)};
+#endif
+    }}
+#if NS
+    const float *pX = X + (size_t)row * 76, *pNZ = NZ_ + ((size_t)k * B + row) * 99, *pC = C;
+    const u16* pY = U + (size_t)row * 72;
+    V see_w, see_up;
+    {{
+{root}
+      see_w = {{{w}}}; see_up = {{{up}}};
+    }}
+    see(see_q, see_qd, see_w, see_up, GOAL + ((size_t)(k + (last ? 0 : 1)) * B + row) * NG, ZH1 + (size_t)row * ND + NZ + NH, j);
+#endif
+{c}'''
+    bwd = change(bwd, (r"void xm_step_sd_bwd\(.*", f"void xmc_step_bwd({ptr('const float', 'X')}, {ptr('const u16', 'U')}, {ptr('const float', 'BIAS RR C CX')}, {ptr('const u16', 'H DW')}, "
+                                                f"{ptr('const float', 'N RX')}, SEE(const float* __restrict__ DO) {ptr('float', 'GX')}, {ptr('u16', 'DU')}, {ptr('float', 'GA S')}, {tail}\n  const float sum = over_rows(N, B);"), *y,
+                 all_steps("RR", 9), (r"const float\* pGX1 = GX1 \+ \(size_t\)row \* 76;", "const float s = row < B ? clip_scale(N[row], sum, B, most) : 0.0f, *pGX1 = CX + (size_t)row * 76, *pRX = RX + ((size_t)k * B + row) * 76;"),
+                 (r"pGX1\[([^\]]*)\]", r"(s * pGX1[\1] + pRX[\1])"),
+                 (r"const float\* pGO = GO \+ \(size_t\)row \* 99;", "const u16* pGO = H + (size_t)row * NH + (HIST - 1) * NO;"), (r"pGO\[([^\]]*)\]", lambda m: f"(s * (bf2f(pGO[{m[1]}]) SEE_SUM(DO[(size_t)row * NW + {m[1]}])))" if int(m[1].split(" ")[0]) < 2 * J + 6 else f"(s * bf2f(pGO[{m[1]}]))"),
+                 (r"const float\* pGFT = GFT \+ \(size_t\)row \* 71;", "const u16* pGFT = DW + (size_t)row * NIN;"), (r"pGFT\[([^\]]*)\]", r"(s * bf2f(pGFT[\1]))"),
+                 (r"float\* qGY = GY \+ \(size_t\)row \* 70;", "u16* qGY = DU + (size_t)row * 72;"), (r"(qGY\[[^\]]*\]) = (.*);", r"\1 = f2bf(\2);"),
+                 (r"(qGA\[0 \+ j\] = .*;)", r"\1\n    if (j == 0) { S[row] = s; qGY[70] = qGY[71] = 0; }"))
+    return f"// GENERATED by tools/gen_step_kernel.py (do not edit): the step inside the imagined chain, after native/chain.cuh. {lanes} lanes forward, {len(Bk)} backward.\n" + fwd + "\n" + bwd
+
+
 def py_funcs(strapdown: bool = False):
     cfg, F, Bk, FJ, BJ, core_in, _ = gen("py", strapdown=strapdown)
     body = lambda st: "".join("    " + s + "\n" for s in st)  # noqa: E731
@@ -649,5 +737,9 @@ if __name__ == "__main__":
     with open(path, "w") as f:
         f.write('static const char* KSRC_STEP = R"KS(\n' + text + ')KS";\n' + consts)
     print(f"wrote {path}: {stats}, {len(text)} bytes")
+    path = os.path.join(root, "native", "chain_step.cuh")
+    with open(path, "w") as f:
+        f.write(chain_text())
+    print(f"wrote {path}")
     if "--check" in sys.argv and not check():
         sys.exit(1)

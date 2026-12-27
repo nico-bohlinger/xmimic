@@ -45,4 +45,8 @@ fi
 g++ -O2 -std=c++17 -shared -fPIC xmk.cpp -o "bin/libxmk.so.tmp.$$" \
   -I"$J/include" $CUDA_INCS \
   "$NVRTC_LIB" -Wl,-rpath,"$NVRTC_RPATH" $CUDA_LINK && mv -f "bin/libxmk.so.tmp.$$" bin/libxmk.so && echo BUILD_OK libxmk || { rm -f "bin/libxmk.so.tmp.$$"; exit 3; }
+BLAS_LIB=$(ls "$V"/cublas/lib/libcublas.so.* "$V"/cu13/lib/libcublas.so.* 2>/dev/null | head -1)  # the one that XLA loads
+g++ -O2 -std=c++17 -shared -fPIC xmf.cpp rollout.cpp -o "bin/libxmf.so.tmp.$$" \
+  -I"$J/include" $CUDA_INCS -I"$V/cublas/include" \
+  "$NVRTC_LIB" "$BLAS_LIB" -Wl,-rpath,"$NVRTC_RPATH" -Wl,-rpath,"$(dirname "$BLAS_LIB")" $CUDA_LINK && mv -f "bin/libxmf.so.tmp.$$" bin/libxmf.so && echo BUILD_OK libxmf || { rm -f "bin/libxmf.so.tmp.$$"; exit 3; }
 g++ -O2 -std=c++17 -shared -fPIC xmdev.cpp -o "bin/libxmdev.so.tmp.$$" -ldl && mv -f "bin/libxmdev.so.tmp.$$" bin/libxmdev.so && echo BUILD_OK libxmdev || { rm -f "bin/libxmdev.so.tmp.$$"; exit 3; }

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import threading
 
 import jax
 import jax.numpy as jnp
@@ -17,6 +18,9 @@ _LIB = None
 _ERR = None
 MODE = "none"
 BARRIER = False
+BODY = None  # native/bin/libxmf.so
+_LOCK = threading.Lock()
+HANDLERS = []  # (library, symbol, name, traits) of everything registered here, for ahead.py
 
 
 def _register_cmd_buffer(name: str, handler_addr: int) -> None:
@@ -56,6 +60,12 @@ def _register_cmd_buffer(name: str, handler_addr: int) -> None:
 
 
 def _load():
+    if _LIB is None and _ERR is None:
+        with _LOCK:  # several programs are loaded at once
+            _register()
+
+
+def _register():
     global _LIB, _ERR, MODE
     if _LIB is not None or _ERR is not None:
         return
@@ -81,9 +91,12 @@ def _load():
             ("xm_bias_elu_fwd", lib.XmBiasEluFwd),
             ("xm_bias_elu_bwd", lib.XmBiasEluBwd),
             ("xm_gclip_bwd4", lib.XmGclipBwd4),
+            ("xm_gclip_rms_bwd4", lib.XmGclipRmsBwd4),
             ("xm_gclip_med_scale", lib.XmGclipMedScale),
             ("xm_dec_to_wm_fwd", lib.XmDecToWmFwd),
             ("xm_dec_to_wm_bwd", lib.XmDecToWmBwd),
+            ("xm_dec_to_wm_body_fwd", lib.XmDecToWmBodyFwd),
+            ("xm_dec_to_wm_body_bwd", lib.XmDecToWmBodyBwd),
             ("xm_hn_shift_fwd", lib.XmHnShiftFwd),
             ("xm_hn_shift_bwd", lib.XmHnShiftBwd),
         )
@@ -95,30 +108,50 @@ def _load():
             for _nm, _sym in _handlers:
                 _register_cmd_buffer(_nm, ctypes.cast(_sym, ctypes.c_void_p).value)
             MODE = "cmd_buffer"
+            HANDLERS.extend((path, _sym.__name__, _nm, 1) for _nm, _sym in _handlers)
         # generation 12: the same copy handler under a second name WITHOUT the command-buffer trait. XLA cannot record it
         # into a CUDA graph, so it ends the graph before it and a new one starts after it (fast_nets.cb_barrier).
         global BARRIER
         try:
             jax.ffi.register_ffi_target("xm_barrier", jax.ffi.pycapsule(lib.XmStack), platform="CUDA")
             BARRIER = True
+            HANDLERS.append((path, "XmStack", "xm_barrier", 0))
         except Exception as e:  # noqa: BLE001  (the other kernels stay usable)
             BARRIER = False
             print(f"xm_barrier not registered: {e!r}", flush=True)
+        body = os.path.join(root, "native", "bin", "libxmf.so")
+        if os.path.exists(body):  # the kernels of --wm_body: a stored program finds their names here, their text comes from body_features.load
+            global BODY
+            BODY = ctypes.CDLL(body)
+            for _nm, _sym in (("xmf_fwd", BODY.XmfFwd), ("xmf_bwd", BODY.XmfBwd), ("xmc", BODY.Xmc), ("xmr_fwd", BODY.XmrForward), ("xmr_bwd", BODY.XmrBackward)):
+                _register_cmd_buffer(_nm, ctypes.cast(_sym, ctypes.c_void_p).value)
+                HANDLERS.append((body, _sym.__name__, _nm, 1))
+            BODY.xmr_use(*(ctypes.cast(x, ctypes.c_void_p) for x in (lib.xmk_rms_silu, lib.xmk_bias_elu)))
+            if "native" in os.environ.get("XMIMIC_FAST_OPTS", "").split(","):  # cuBLAS for native/rollout.cpp: impossible later, while XLA records a graph
+                if any([BODY.xmr_ready(dev.local_hardware_id) for dev in jax.local_devices()]):
+                    raise RuntimeError("xmr_ready: no cuBLAS handle")
         _LIB = lib
         # compile the kernels now and load them into the CUDA context of EVERY card (the module is per context), in a
         # program too small for a CUDA graph (not inside a stream capture).
         # This loader runs WHILE A TRAINING PROGRAM IS TRACED (fast_nets.py calls available() under jit): without
         # ensure_compile_time_eval the small program is staged into that trace as dead code and never runs, and the first
         # training call compiles the kernel text with NVRTC and loads the module inside the clock.
-        tiny = jax.jit(lambda *a: ln_silu_bwd(*a, rows_per_block=8, cpt=1))
-        with jax.ensure_compile_time_eval():
-            for dev in jax.devices():
-                z = jax.device_put(jnp.zeros((8, 32), jnp.bfloat16), dev)
-                v = jax.device_put(jnp.zeros((32,), jnp.float32), dev)
-                jax.block_until_ready(tiny(z, z, v, v, v))
+        if os.environ.get("XMIMIC_KERNELS_BESIDE", "1") == "1":  # stored programs need the names now and the code at their first call: they wait for it there (get_mod)
+            threading.Thread(target=_compile, daemon=True).start()
+        else:
+            _compile()
     except Exception as e:  # noqa: BLE001  (no library, no GPU: the JAX forms are used)
         _LIB, _ERR = None, repr(e)
         print(f"[xmimic.ffi_kernels] WARNING: FFI library disabled ({_ERR})", flush=True)
+
+
+def _compile():
+    tiny = jax.jit(lambda *a: ln_silu_bwd(*a, rows_per_block=8, cpt=1))
+    with jax.ensure_compile_time_eval():
+        for dev in jax.devices():
+            z = jax.device_put(np.zeros((8, 32), jnp.bfloat16), dev)
+            v = jax.device_put(np.zeros((32,), np.float32), dev)
+            jax.block_until_ready(tiny(z, z, v, v, v))
 
 
 def available() -> bool:
@@ -257,6 +290,18 @@ def gclip_bwd4(g0, g1, g2, g3, k):
     return res[:4]
 
 
+def gclip_rms_bwd4(g0, g1, g2, g3, k):
+    """Fused O(B) RMS row-norm clip for 4 2D fp32/bf16 carry leaves."""
+    B = g0.shape[0]
+    bf_mask = sum((1 << i) for i, x in enumerate((g0, g1, g2, g3)) if x.dtype == jnp.bfloat16)
+    out = tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (g0, g1, g2, g3)) + (
+        jax.ShapeDtypeStruct((B,), jnp.float32),
+        jax.ShapeDtypeStruct((B,), jnp.float32),
+    )
+    res = jax.ffi.ffi_call("xm_gclip_rms_bwd4", out)(g0, g1, g2, g3, jnp.asarray(k, jnp.float32), bf_mask=np.int32(bf_mask))
+    return res[:4]
+
+
 def gclip_med_scale(n, k):
     """Exact O(B) median clip scale s = min(1, k * median(n) / (n + 1e-30)) via 4-pass radix select."""
     return jax.ffi.ffi_call("xm_gclip_med_scale", jax.ShapeDtypeStruct(n.shape, jnp.float32))(n, jnp.asarray(k, jnp.float32))
@@ -272,6 +317,22 @@ def dec_to_wm_bwd(da, dxw, a_inv, nf):
     B, J = da.shape[0], da.shape[1]
     out = (jax.ShapeDtypeStruct((B, J), jnp.float32), jax.ShapeDtypeStruct((B, nf), jnp.float32))
     return jax.ffi.ffi_call("xm_dec_to_wm_bwd", out)(da, dxw, a_inv)
+
+
+def dec_to_wm_body_fwd(a, ft, a_m, a_inv, xi_norm, bf_out):
+    B, J, NF, NX, NB = a.shape[0], a.shape[1], ft.shape[1], xi_norm.shape[1], bf_out.shape[1]
+    out = jax.ShapeDtypeStruct((B, NF + J + NX + NB), jnp.bfloat16)
+    return jax.ffi.ffi_call("xm_dec_to_wm_body_fwd", out)(a, ft, a_m, a_inv, xi_norm, bf_out)
+
+
+def dec_to_wm_body_bwd(dxw, a_inv, nf, nb):
+    B, J = dxw.shape[0], a_inv.shape[0]
+    out = (
+        jax.ShapeDtypeStruct((B, J), jnp.float32),
+        jax.ShapeDtypeStruct((B, nf), jnp.float32),
+        jax.ShapeDtypeStruct((B, nb), jnp.float32),
+    )
+    return jax.ffi.ffi_call("xm_dec_to_wm_body_bwd", out)(dxw, a_inv)
 
 
 def hn_shift_fwd(hn, o1n):

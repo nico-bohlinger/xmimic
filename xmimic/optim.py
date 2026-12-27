@@ -84,7 +84,7 @@ def step(params, grads, state, mask, lr, betas=(0.9, 0.999), eps: float = 1e-8, 
                 upd = _normuon(upd)
             ratio = 0.2 * max(p.shape[0], p.shape[1]) ** 0.5
             p1 = p_dec - lr * ratio * upd
-            if unit:  # TRACK NN: back to the start norm of torch's default init, sqrt(out / 3)
+            if unit:  # back to the start norm of torch's default init, sqrt(out / 3)
                 p1 = p1 * ((p.shape[1] / 3.0) ** 0.5 / jnp.linalg.norm(p1))
             return p1, {"buf": buf}
         mm = b1 * s["m"] + (1 - b1) * g

@@ -18,9 +18,8 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 import numpy as np
-from mujoco import mjx
 
-from .mdp import MAX_STEP_REWARD, flatten_state
+from .mdp import MAX_STEP_REWARD, TERM_HEIGHT, TERM_TILT, flatten_state
 from .motion import BIN_FRAMES
 from .rot import mat_to_quat, mv3, quat_to_mat, so3_exp, tr3
 
@@ -28,7 +27,7 @@ DECIMATION = 4
 
 
 class LeanData(NamedTuple):
-    """TRACK PHYSICS generation 13 (XMIMIC_LEAN_SIM=1): the five arrays of the simulator state that the NablaEngine path
+    """XMIMIC_LEAN_SIM=1: the five arrays of the simulator state that the NablaEngine path
     reads and writes. It stands in for the MJX data (185 leaves) in the carry, so a call of the collection program
     flattens 180 leaves less."""
 
@@ -56,7 +55,7 @@ def _search_rows(tab, row, q):
 
 def _set_cols(base, writes):
     """`base.at[:, idx].set(val)` for a chain of (idx, val) pairs as ONE concatenate of column slices: no scatter kernel
-    (TRACK PHYSICS generation 19, under XMIMIC_TAIL_LEAN=1, bitwise). idx is a slice or an integer array of distinct columns. Later writes
+    (under XMIMIC_TAIL_LEAN=1, bitwise). idx is a slice or an integer array of distinct columns. Later writes
     win, as in the chain. The switch off gives the chain itself."""
     if os.environ.get("XMIMIC_TAIL_LEAN", "0") != "1":
         for idx, val in writes:
@@ -114,6 +113,10 @@ def _motor_vmax(effort: np.ndarray) -> np.ndarray:
     return np.where(e >= 120.0, 20.0, np.where(e >= 70.0, 32.0, np.where(e >= 20.0, 37.0, 22.0))).astype(np.float32)
 
 
+RISING, RISING_AHEAD = 0.2, (0, 5, 10, 15)  # --reset_push_rising: the pelvis of the reference moves up faster than this (m/s), now or this many control steps later
+PUSH = 0.6, 1.2, 1.5  # --reset_push: largest change of the root's speed (m/s) and turning speed (rad/s) and of the joint speeds (rad/s), per axis
+
+
 class Sim:
     """``num_envs`` G1 worlds stepped together at 50 Hz (4 physics substeps of 5 ms per control step).
 
@@ -123,11 +126,20 @@ class Sim:
     def __init__(self, mj_model, meta: dict, num_envs: int, mdp, eval_mode: bool = False, gamma: float = 0.99,
                  max_episode_steps: int = 500, fail_reset: float = 0.0, device=None, physics: str = "mjwarp",
                  nabla_iters: int = 100, settled_starts: int = 0, delay_max_substeps: int = 0, speed_limit: int = 0,
-                 dr_pd: float = 0.0, track_prev2: bool = False):  # fmt: skip
-        from warp import JaxCallableGraphMode
-
+                 dr_pd: float = 0.0, track_prev2: bool = False, train_friction: float = -1.0,
+                 gap_nets=None, p_init_gap: float = 0.0, skip_r22: int = 0,
+                 full_sc: bool = False, nabla_max_contacts: int = 0, nabla_max_rows: int = 0,
+                 bones_curriculum: int = 0, bones_categories: str = "", review_share: float = 0.60,
+                 review_carried_share: float = 0.25, review_pool_cap: int = 8192, start_mem_cap: int = 16384,
+                 lazy_engine: bool = False, body_every: int = 1, body_margin: int = 0):  # fmt: skip
+        """``body_every``: 2 or 4: training only, contacts between bodies are searched in every 2nd or 4th physics step of a control step (0: never).
+        ``body_margin`` (mm): such a search also hands over the pairs that are closer than this, for the steps until the next search.
+        ``lazy_engine``: NablaEngine is set up at the first use (a warm start loads finished programs and never traces)."""
         self.m, self.meta, self.N, self.mdp = mj_model, meta, num_envs, mdp
         self.eval_mode = eval_mode
+        if body_every != 1 and (eval_mode or physics != "nabla"):
+            raise ValueError("body_every is an approximation for training in NablaEngine: evaluations search for contacts in every physics step")
+        self.body_every, self.body_margin = int(body_every), int(body_margin)
         self.gamma, self.fail_reset = gamma, fail_reset
         self.max_episode_steps = max_episode_steps if not eval_mode else 10**9
         self.owner = None  # the trainer (PROBE generation 9): its cfg is read at trace time by _c
@@ -135,8 +147,25 @@ class Sim:
         self.delay_max_substeps = 0 if eval_mode else int(delay_max_substeps)
         self.speed_limit = bool(speed_limit)
         self.dr_pd = 0.0 if eval_mode else float(dr_pd)
+        self.train_friction = -1.0 if eval_mode else float(train_friction)
+        self.gap_nets = gap_nets
+        self.p_init_gap = 0.0 if eval_mode else float(p_init_gap)
+        self.skip_r22 = bool(skip_r22)
+        self.full_sc = bool(full_sc)
+        self.nabla_max_contacts = int(nabla_max_contacts)
+        self.nabla_max_rows = int(nabla_max_rows)
+        self.bones_curriculum = bones_curriculum == 1
+        self.bones_categories = str(bones_categories)
+        self.review_share = float(review_share)
+        self.review_carried_share = float(review_carried_share)
+        self.review_pool_cap = int(review_pool_cap)
+        self.start_mem_cap = int(start_mem_cap)
+        self._start_mem = None
+        self.practice = None  # practice.Practice when bones_curriculum == 2
         self.track_prev2 = bool(track_prev2) or self.delay_max_substeps > 0
         self.substep_act = (self.delay_max_substeps > 0) or self.speed_limit or (self.dr_pd > 0.0)
+        if body_every != 1 and self.substep_act:
+            raise ValueError("body_every needs the four physics steps of a control step in one call: no delay, speed limit or dr_pd")
         self.J = len(meta["joint_names"])
         self.layout = XiLayout(meta)
         self.qadr = np.asarray(meta["qpos_adr"])
@@ -157,9 +186,21 @@ class Sim:
         self.reset_pos, self.reset_rot = np.asarray(dr["reset_pos"], np.float32), np.asarray(dr["reset_rot"], np.float32)
         self.reset_lin_vel, self.reset_ang_vel = np.asarray(dr["reset_lin_vel"], np.float32), np.asarray(dr["reset_ang_vel"], np.float32)
         self.reset_joint_pos, self.reset_joint_vel = dr["reset_joint_pos"], dr["reset_joint_vel"]
+        self.physics_kind = physics
+        self.lean = (physics == "nabla") and (os.environ.get("XMIMIC_LEAN_SIM", "0") == "1")
+        if not self.lean:
+            self._init_warp(device)
+        self.nb_step, self._nabla_args = None, (mj_model, meta, nabla_iters)
+        if physics == "nabla" and not lazy_engine:
+            self.engine()
+
+    def _init_warp(self, device):
+        from mujoco import mjx
+        from warp import JaxCallableGraphMode
+
         device = device if device is not None else jax.devices()[0]
         # Warp's own CUDA-graph capture of each physics call (graph mode "jax", XLA capturing the Warp call, is not supported)
-        # TRACK LAYOUT knobs (tests): XMIMIC_GRAPH_CACHE=N keeps N captured graphs per Warp callable instead of 32,
+        # knobs (tests): XMIMIC_GRAPH_CACHE=N keeps N captured graphs per Warp callable instead of 32,
         # XMIMIC_GRAPH_MODE=WARP_STAGED_EX (or WARP_STAGED) for the training worlds only.
         import warp as wp
 
@@ -174,16 +215,18 @@ class Sim:
                 return c
 
             wp.jax_callable = _jc
-        gm = JaxCallableGraphMode.WARP if eval_mode else getattr(JaxCallableGraphMode, os.environ.get("XMIMIC_GRAPH_MODE", "WARP"))
-        self.mx = mjx.put_model(mj_model, impl="warp", device=device, graph_mode=gm)
-        self.dx0 = mjx.make_data(mj_model, impl="warp", device=device, naconmax=num_envs * meta["sim"]["nconmax"], njmax=meta["sim"]["njmax"])
+        gm = JaxCallableGraphMode.WARP if self.eval_mode else getattr(JaxCallableGraphMode, os.environ.get("XMIMIC_GRAPH_MODE", "WARP"))
+        self.mx = mjx.put_model(self.m, impl="warp", device=device, graph_mode=gm)
+        self.dx0 = mjx.make_data(self.m, impl="warp", device=device, naconmax=self.N * self.meta["sim"]["nconmax"], njmax=self.meta["sim"]["njmax"])
         self.model_axes = jax.tree.map(lambda _: None, self.mx).replace(geom_friction=0, body_ipos=0)
-        self.physics_kind = physics
-        if physics == "nabla":
-            self._init_nabla(mj_model, meta, nabla_iters)
+
+    def engine(self):
+        """NablaEngine's library for this model, built or loaded once, its programs registered with XLA."""
+        if self.nb_step is None:
+            self._init_nabla(*self._nabla_args)
 
     def _init_nabla(self, mj_model, meta, iters):
-        """TRACK-NABLA: NablaEngine's forest engine as the training physics (generated CUDA, one FFI call per control step).
+        """NablaEngine's forest engine as the training physics (generated CUDA, one FFI call per control step).
         The engine needs xmimic's scene converted: static bodies fused into their parents and the type-mask contacts as
         explicit pairs (nablaengine.envs.convert.to_engine). Measured on 1024 states: equal to MuJoCo C at float32 level
         without the CoM offset. With it the dynamics differ slightly: the head (1.036 kg) is fused into the torso, so the
@@ -195,26 +238,42 @@ class Sim:
         from nablaengine import jax_ffi
         from nablaengine.envs import convert
 
-        from .model import ASSETS
+        from . import contact_count, newton_contacts
+        from .model import ASSETS, fullsc_xml
 
         xml = (ASSETS / "scene.xml").read_text()
+        if self.full_sc:
+            xml = fullsc_xml(xml)
+        if newton_contacts.used(mj_model):  # load_model(newton_contacts=True)
+            xml = newton_contacts.scene(xml)
+            newton_contacts.install()
         assets = {os.path.relpath(f, ASSETS): open(f, "rb").read() for f in glob.glob(str(ASSETS / "assets" / "**" / "*"), recursive=True) if os.path.isfile(f)}
         m = convert.to_engine(xml, assets=assets).model
         for k in ("timestep", "integrator", "cone", "solver", "iterations", "tolerance", "ls_iterations", "ls_tolerance", "ccd_iterations", "impratio"):
             setattr(m.opt, k, getattr(mj_model.opt, k))
         for field, value in meta["exact"].items():  # the exact values where the converted model kept the array's size
             v = np.asarray(value, dtype=np.float64)
-            if getattr(m, field).size == v.size:
+            if getattr(m, field).size == v.size and (self.train_friction < 0.0 or field != "geom_friction"):
                 getattr(m, field)[:] = v.reshape(getattr(m, field).shape)
+        if not mj_model.actuator_forcelimited.any():  # load_model(joint_torque_limit=True)
+            m.actuator_forcelimited[:] = 0
+        if self.train_friction >= 0.0:
+            m.geom_friction[m.geom_bodyid == 0, 0] = float(self.train_friction)
+            if m.npair > 0:
+                m.pair_friction[:, :2] = float(self.train_friction)
         name = mujoco.mj_id2name(mj_model, mujoco.mjtObj.mjOBJ_BODY, self.com_body)
         fused = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, name)
         self.nb_com_scale = float(mj_model.body_mass[self.com_body] / m.body_mass[fused])
         self.nb_iters = int(iters)
         from . import nabla_fast
 
+        nabla_fast.forward_only()
         nabla_fast.install()  # --nabla_hull / --nabla_defer: edits the generated CUDA text before the library is built
-        self.nb_info = jax_ffi.init(model=m, foot_pairs=list(range(m.npair)), com_body=name, max_contacts=64, max_rows=320)
+        mc = self.nabla_max_contacts or (128 if self.full_sc else 64)
+        mr = self.nabla_max_rows or (576 if self.full_sc else 320)
+        self.nb_info = jax_ffi.init(model=m, foot_pairs=list(range(m.npair)), com_body=name, max_contacts=mc, max_rows=mr)
         self.nb_step = jax_ffi.step
+        contact_count.LIBRARY.update(counters=jax_ffi._STATE["targets"]["diag"], contacts=self.nb_info["maxcon"], rows=self.nb_info["nefc"])
 
     def _substep_ctrl(self, q, qd, target, kp_s, kd_s):
         """Convert desired joint target + optional PD DR & asymmetric DC motor torque-speed roll-off into an equivalent
@@ -232,12 +291,19 @@ class Sim:
     def physics_nabla(self, data, target, xi, a_seq=None, delay_sub=None, kp_s=None, kd_s=None):
         """One control step of every world in NablaEngine. When substep_act is False (default), runs ONE FFI call with
         substeps=DECIMATION (zero overhead). When substep delay, speed_limit or dr_pd is active, steps substep-by-substep."""
+        from . import nabla_fast
+
+        self.engine()
         L = self.layout
-        fric = xi[:, L.friction.start] if self.dr_pd > 0.0 else jnp.maximum(xi[:, L.friction.start], 1.0)
+        if self.train_friction >= 0.0:
+            fric = jnp.maximum(xi[:, L.friction.start], self.train_friction)
+        else:
+            fric = xi[:, L.friction.start] if self.dr_pd > 0.0 else jnp.maximum(xi[:, L.friction.start], 1.0)
         com = xi[:, L.com] * self.nb_com_scale
         if not self.substep_act:
             ctrl = _set_cols(data.ctrl, [(self.act, target)])
-            q, v, w = self.nb_step(data.qpos, data.qvel, data.qacc_warmstart, ctrl, fric, com, iterations=self.nb_iters, substeps=DECIMATION)
+            search = () if self.eval_mode else (self.body_every, self.body_margin)  # a copy of the training's simulator in evaluation mode is exact too
+            q, v, w = self.nb_step(data.qpos, data.qvel, data.qacc_warmstart, ctrl, fric, com, substeps=DECIMATION, iterations=nabla_fast.call(self.nb_iters, *search))
             return data.replace(qpos=q, qvel=v, qacc_warmstart=w, ctrl=ctrl, time=data.time + DECIMATION * self.m.opt.timestep)
         a_cur, a_p1, a_p2 = a_seq
         dq0 = xi[:, L.joint_offset]
@@ -257,7 +323,7 @@ class Sim:
         """A recipe value read through the trainer's cfg at trace time (PROBE generation 9). The sweep engine swaps that cfg
         for a view that returns traced scalars, so these values become runtime inputs. Without a trainer: the default."""
         o = self.owner
-        return default if o is None else getattr(o.cfg, name)
+        return default if o is None else getattr(o.cfg, name, default)
 
     def _cap(self):
         """The episode cap in control steps (a scalar, or one value per world when a share of the worlds plays long)."""
@@ -265,51 +331,67 @@ class Sim:
             return self.max_episode_steps
         cap, ls = self._c("max_episode_steps", self.max_episode_steps), self._c("ep_long_share", 0.0)
         ss = self._c("src_share", 0.0)
-        ls_off, ss_off = isinstance(ls, float) and ls == 0.0, isinstance(ss, float) and ss == 0.0
-        if ls_off and ss_off:
+        ls_off, ss_off, free = isinstance(ls, float) and ls == 0.0, isinstance(ss, float) and ss == 0.0, self._free_worlds()
+        if ls_off and ss_off and free is None:
             return cap
         idx = jnp.arange(self.N)
         if not ls_off:
             cap = jnp.where(idx < self.N * ls, jnp.maximum(cap, self._c("ep_long_cap", 500)), cap)
         if not ss_off:  # PROBE generation 10: the source worlds are the last ones, so both shares can be used together
             cap = jnp.where(idx >= self.N * (1.0 - ss), self._c("src_cap", 500), cap)
-        return cap
+        return cap if free is None else jnp.where(free, 2**30, cap)
+
+    def _free_worlds(self):
+        """Which worlds start anywhere and play on without a cap (--free_share), None without the option."""
+        n = round(self.N * float(self._c("free_share", 0.0)))
+        return jnp.arange(self.N) >= self.N - n if n else None
 
     # ------------------------------------------------------------------ setup
-    def init(self, key, motion):
-        """Batched model (per-env friction and CoM), initial env state, every world reset onto the reference."""
+    def init(self, key, motion, practice=None):
+        """Batched model (per-env friction and CoM), initial env state, every world reset onto the reference.
+        ``practice``: the settings of the practice rule as arrays, when this function is traced (default: their values)."""
         N, L = self.N, self.layout
         kf, kc, kr = jax.random.split(key, 3)
         xi = jnp.zeros((N, L.dim))
         if self.eval_mode:
             fric = jnp.ones((N, 1))
             com = jnp.zeros((N, 3))
+        elif self.train_friction >= 0.0:
+            lo, hi = self.train_friction, self.meta["dr"]["friction_range"][1]
+            fric = jax.random.uniform(kf, (N, 1), minval=lo, maxval=hi)
+            com = jax.random.uniform(kc, (N, 3), minval=self.com_range[:, 0], maxval=self.com_range[:, 1])
         else:
             lo, hi = (0.4, 1.25) if self.dr_pd > 0.0 else self.meta["dr"]["friction_range"]
             fric = jax.random.uniform(kf, (N, 1), minval=lo, maxval=hi)
             com = jax.random.uniform(kc, (N, 3), minval=self.com_range[:, 0], maxval=self.com_range[:, 1])
         xi = xi.at[:, L.friction].set(fric).at[:, L.com].set(com)
-        fr = jnp.broadcast_to(self.mx.geom_friction, (N,) + self.mx.geom_friction.shape)
-        fr = fr.at[:, self.robot_geoms, 0].set(fric)
-        if self.dr_pd > 0.0 and len(self.ground_geoms) > 0:
-            fr = fr.at[:, self.ground_geoms, 0].set(fric)
-        ip = jnp.broadcast_to(self.mx.body_ipos, (N,) + self.mx.body_ipos.shape)
-        ip = ip.at[:, self.com_body].add(com)
-        model_b = self.mx.replace(geom_friction=fr, body_ipos=ip)
         nb = motion.num_bins
-        data = jax.vmap(lambda q: self.dx0.replace(qpos=q))(jnp.tile(self.dx0.qpos[None], (N, 1)))
-        if self.physics_kind == "nabla" and os.environ.get("XMIMIC_LEAN_SIM", "0") == "1":
-            # TRACK PHYSICS generation 13: NablaEngine reads five arrays of the data and nothing of the batched MJX model.
-            # The same arrays (same values, shapes and types) in a small container, and no model in the consts.
-            data = LeanData(*(getattr(data, k) for k in LeanData._fields))
+        if self.lean:
+            # Nabla reads only these five fields. Avoid constructing and batching an unused Warp scene.
+            m = self.m
             model_b = ()
+            data = LeanData(jnp.broadcast_to(jnp.asarray(m.qpos0, jnp.float32), (N, m.nq)),
+                            jnp.zeros((N, m.nv), jnp.float32), jnp.zeros((N, m.nv), jnp.float32),
+                            jnp.zeros((N, m.nu), jnp.float32), jnp.zeros(N, jnp.float32))
+        else:
+            fr = jnp.broadcast_to(self.mx.geom_friction, (N,) + self.mx.geom_friction.shape)
+            fr = fr.at[:, self.robot_geoms, 0].set(fric)
+            if self.train_friction >= 0.0 and len(self.ground_geoms) > 0:
+                fr = fr.at[:, self.ground_geoms, 0].set(self.train_friction)
+            elif self.dr_pd > 0.0 and len(self.ground_geoms) > 0:
+                fr = fr.at[:, self.ground_geoms, 0].set(fric)
+            ip = jnp.broadcast_to(self.mx.body_ipos, (N,) + self.mx.body_ipos.shape)
+            ip = ip.at[:, self.com_body].add(com)
+            model_b = self.mx.replace(geom_friction=fr, body_ipos=ip)
+            data = jax.vmap(lambda q: self.dx0.replace(qpos=q))(jnp.tile(self.dx0.qpos[None], (N, 1)))
+        nb_stat = 1 if ((self.bones_curriculum or self.practice is not None) and not self.eval_mode) else nb
         st = {
             "data": data, "xi": xi,
             "f": jnp.zeros(N, jnp.int32), "ep_step": jnp.zeros(N, jnp.int32), "a_prev": jnp.zeros((N, self.J)),
             "start_bin": jnp.zeros(N, jnp.int32), "ep_disc_ret": jnp.zeros(N), "ep_ret": jnp.zeros(N),
-            "bin_G": jnp.zeros(nb), "bin_w_avg": jnp.full(nb, 1.0 / nb, jnp.float32), "bin_fail": jnp.zeros(nb),
-            "bin_r": jnp.ones(nb),
-            "focus_q": jnp.full(nb, 1.0 / nb, jnp.float32), "focus_share": jnp.zeros((), jnp.float32),
+            "bin_G": jnp.zeros(nb_stat), "bin_w_avg": jnp.full(nb_stat, 1.0 / nb_stat, jnp.float32), "bin_fail": jnp.zeros(nb_stat),
+            "bin_r": jnp.ones(nb_stat),
+            "focus_q": jnp.full(nb_stat, 1.0 / nb_stat, jnp.float32), "focus_share": jnp.zeros((), jnp.float32),
             "done_eval": jnp.zeros(N, bool), "failed_eval": jnp.zeros(N, bool),
         }  # fmt: skip
         if self.track_prev2:
@@ -319,18 +401,60 @@ class Sim:
         if self.dr_pd > 0.0:
             st["kp_s"] = jnp.ones((N, self.J), jnp.float32)
             st["kd_s"] = jnp.ones((N, self.J), jnp.float32)
-        prev = np.arange(nb) - 1
-        bin_clip = np.asarray(motion.bin_clip)
-        self.bin_prev = np.asarray(np.where((prev >= 0) & (bin_clip[np.maximum(prev, 0)] == bin_clip), prev, prev + 1))
-        # PROBE generation 10 (--prior_share): the lowest R22 of the reference root per reset bin, from the motion data
-        r22min = np.full(nb, 1.0, np.float32)
-        np.minimum.at(r22min, np.asarray(motion.frame_bin), np.asarray(motion.root_R[:, 2, 2]))
-        self.bin_r22 = r22min
-        # PROBE generation 11 (--def_share): 1 / (bins of the bin's clip), mean 1 over the bins
-        ic = 1.0 / np.bincount(bin_clip)[bin_clip].astype(np.float32)
-        self.bin_iclip = ic / ic.mean()
-        st = self.reset_masked(motion, st, jnp.ones(N, bool), kr)
-        return model_b, st
+        if self.practice is not None and not self.eval_mode:
+            st["practice"] = self.practice.init(practice)
+            if self.practice.margin_power:
+                st["peak"] = jnp.zeros(N, jnp.float32)
+            self.bin_prev = None
+            self.bin_r22 = None
+            self.bin_iclip = None
+        elif self.bones_curriculum and not self.eval_mode:
+            from . import bones_curriculum as bc
+
+            c_off, c_clips, n_cl, c_w = bc.load_cluster_index(self.bones_categories, motion.names)
+            print(f"[v6] BONES O(1) curriculum: {n_cl} clusters, {len(c_clips)} clips, pool_cap={self.review_pool_cap}, start_mem={self.start_mem_cap}", flush=True)
+            self._start_mem = bc.StartMemory(self.start_mem_cap, self.m.nq, self.m.nv, self.J)
+            cap = self.review_pool_cap
+            st.update({
+                "rev_frames": jnp.zeros((cap,), jnp.int32),
+                "rev_alpha": jnp.full((cap,), 2.0, jnp.float32),
+                "rev_beta": jnp.full((cap,), 1.0, jnp.float32),
+                "rev_active": jnp.zeros((), jnp.int32),
+                "rev_share": jnp.zeros((), jnp.float32),
+                "env_pool_idx": jnp.full((N,), -1, jnp.int32),
+                "start_mem": self._start_mem.init(),
+                "cluster_offsets": jnp.asarray(c_off, jnp.int32),
+                "cluster_clips": jnp.asarray(c_clips, jnp.int32),
+                "cluster_probs": jnp.asarray(c_w, jnp.float32),
+            })
+            self.bin_prev = None
+            self.bin_r22 = None
+            self.bin_iclip = None
+        else:
+            bin_clip, self.bin_prev = self.bins_before(motion)
+            # PROBE generation 10 (--prior_share): skip r22min scan for compact BONES-SEED (51.9M frames) or --skip_r22 1
+            if self.skip_r22 or getattr(motion, "is_compact", False):
+                self.bin_r22 = None
+            else:
+                r22min = np.full(nb, 1.0, np.float32)
+                np.minimum.at(r22min, np.asarray(motion.frame_bin), np.asarray(motion.root_R[:, 2, 2]))
+                self.bin_r22 = r22min
+            # PROBE generation 11 (--def_share): 1 / (bins of the bin's clip), mean 1 over the bins
+            ic = 1.0 / np.bincount(bin_clip)[bin_clip].astype(np.float32)
+            self.bin_iclip = ic / ic.mean()
+        # Keep motion dynamic. Fusing the initial reset can change the last bits of the pose.
+        reset = self.reset_masked
+        if not self.eval_mode and getattr(motion, "is_compact", False) and os.environ.get("XMIMIC_JIT_RESET") == "1":
+            reset = jax.jit(reset)
+        from .algorithm import apart
+
+        return model_b, apart(reset(motion, *apart((st, jnp.ones(N, bool), kr))))
+
+    def bins_before(self, motion):
+        """(the clip of every bin, the bin before it in this clip or itself): constants, also while the start is traced."""
+        bin_clip = np.asarray(getattr(self.owner, "motion", motion).bin_clip)
+        prev = np.arange(len(bin_clip)) - 1
+        return bin_clip, np.asarray(np.where((prev >= 0) & (bin_clip[np.maximum(prev, 0)] == bin_clip), prev, prev + 1))
 
     # ------------------------------------------------------------------ state
     def state(self, data):
@@ -341,7 +465,7 @@ class Sim:
 
     # ------------------------------------------------------------------ reset
     def soft_part(self, st, temp, G_max, k):
-        """The low-return part of the reset mixture over the start bins (TRACK-SCALE, patch SCALE_02, in the option form of
+        """The low-return part of the reset mixture over the start bins (patch SCALE_02, in the option form of
         PROBE_12). k = 0: softmax(-temp G / G_max). k > 0: softmax(k z) of the standard score z = (mean G - G) / std G over
         the bins, cut at soft_zmax, so that one bin with a very low return cannot take the whole part."""
         base = jax.nn.softmax(-temp * st["bin_G"] / G_max)
@@ -377,11 +501,26 @@ class Sim:
 
     def sample_frames(self, motion, st, key, gate):
         """Reset frames: a bin from BlinkMimic's mixture (uniform, low-return softmax, its running average, recent
-        failures, and the probes' focus distribution), then a uniform frame inside the bin."""
+        failures, and the probes' focus distribution), then a uniform frame inside the bin.
+        When ``bones_curriculum`` is active, uses O(1) cluster-hierarchical base sampling + Beta-Thompson review pool."""
+        if self.practice is not None and not self.eval_mode:
+            f = self.practice.sample(motion, st["practice"], key, self.N)
+            return f, motion.frame_bin[f], st["bin_w_avg"]
+        if self.bones_curriculum and not self.eval_mode:
+            from . import bones_curriculum as bc
+
+            kb, kt, kr = jax.random.split(key, 3)
+            base_f, _ = bc.sample_cluster_frames(
+                kb, st["cluster_offsets"], st["cluster_clips"], motion.clip_start, motion.clip_end, self.N, st["cluster_probs"]
+            )
+            pool_idx = bc.thompson_sample_review(kt, st["rev_alpha"], st["rev_beta"], self.N, active_count=st["rev_active"])
+            is_rev = (jax.random.uniform(kr, (self.N,)) < st["rev_share"]) & (st["rev_active"] > 0)
+            f = jnp.where(is_rev, st["rev_frames"][pool_idx], base_f)
+            return f, motion.frame_bin[f], st["bin_w_avg"], jnp.where(is_rev, pool_idx, -1)
         nb = motion.num_bins
         G_max = MAX_STEP_REWARD / (1 - self.gamma)
         uni, sw, temp = self._c("reset_uni", 0.5), self._c("reset_soft", 0.4), self._c("reset_temp", 25.0)
-        sk = self._c("soft_k", 0.0)  # TRACK-SCALE (SCALE_02): k > 0 = the low-return part by the standard score
+        sk = self._c("soft_k", 0.0)  # (SCALE_02): k > 0 = the low-return part by the standard score
         ksq = self._c("reset_keep_sq", 0)
         if all(isinstance(x, float) for x in (uni, sw, temp, sk)) and (uni, sw, temp, sk) == (0.5, 0.4, 25.0, 0.0) and not ksq:  # the published mixture
             soft = jax.nn.softmax(-25.0 * st["bin_G"] / G_max)
@@ -403,7 +542,7 @@ class Sim:
             fr = self._c("fail_reset", self.fail_reset)
             lead = self._c("fail_lead", 1)
             if lean:
-                fail = self._lead_sum(st["bin_fail"], lead)  # TRACK PHYSICS generations 12 and 20: the same sums without a scatter
+                fail = self._lead_sum(st["bin_fail"], lead)  # the same sums without a scatter
             elif isinstance(lead, int) and lead == 1:  # the published rule: one bin before the fall
                 fail = jnp.zeros(nb).at[self.bin_prev].add(st["bin_fail"])
             else:  # PROBE generation 10: spread over the bins 1..lead before the fall (lead 1 gives the published values)
@@ -435,9 +574,9 @@ class Sim:
                 src = jnp.where(pq.sum() > 0, (1 - ps) * src + ps * pq / jnp.maximum(pq.sum(), 1e-6), src)
             is_src = jnp.arange(self.N) >= self.N * (1.0 - ss)
         if os.environ.get("XMIMIC_BIN_SAMPLER", "gumbel") == "icdf":
-            # TRACK LAYOUT knob: the same categorical distribution by inverse CDF (N uniforms and a binary search) instead
+            # knob: the same categorical distribution by inverse CDF (N uniforms and a binary search) instead
             # of N x num_bins Gumbel draws. Another random stream, so a run with it is not bitwise the reference.
-            if src_on:  # TRACK PHYSICS generation 20: both tables in one cumulative sum and one search
+            if src_on:  # both tables in one cumulative sum and one search
                 cdf2 = jnp.cumsum(jnp.maximum(jnp.stack((probs, src)), 1e-30), 1)
                 u = jax.random.uniform(kb, (self.N,)) * cdf2[0, -1]
                 uq = jnp.where(is_src, u / cdf2[0, -1] * cdf2[1, -1], u)
@@ -451,35 +590,132 @@ class Sim:
             bins = jax.random.categorical(kb, lg)
         else:
             bins = jax.random.categorical(kb, jnp.log(jnp.maximum(probs, 1e-30)), shape=(self.N,))
+        free = self._free_worlds()
+        if free is not None:
+            bins = jnp.where(free, jax.random.randint(jax.random.fold_in(kb, 1), (self.N,), 0, nb), bins)
         start = motion.bin_start[bins]
         end = jnp.minimum(start + BIN_FRAMES, motion.clip_end[motion.bin_clip[bins]])
-        f = start + (jax.random.uniform(kf, (self.N,)) * (end - start)).astype(jnp.int32)
+        span = jnp.maximum(end - start, 1)
+        f = start + jnp.minimum((jax.random.uniform(kf, (self.N,)) * span.astype(jnp.float32)).astype(jnp.int32), span - 1)
         return f, bins, w_avg
+
+    @staticmethod
+    def rises(motion, frames):
+        """Whether the reference stands up, climbs or jumps at ``frames`` or soon after."""
+        later = jnp.minimum(frames + jnp.asarray(RISING_AHEAD)[:, None], motion.clip_end[motion.clip_id[frames]])
+        return (motion.ref_state(later.reshape(-1))[2][:, 2].reshape(later.shape) > RISING).any(0)
+
+    def noisy_reference(self, motion, frames, ks, practice=None, push=None):
+        """Reference states at ``frames`` with the noise of a training reset. ``practice``: its state, with --practice_first_pose.
+        ``push``: share with the speeds of a pushed robot, None for --reset_push and --reset_push_rising."""
+        p, R, v, w, q, qd = motion.ref_state(frames)
+        N, J = q.shape
+        u = lambda k, half: (2 * jax.random.uniform(k, (N, half.shape[0])) - 1) * half  # noqa: E731
+        p = p + u(ks[1], self.reset_pos)
+        R = jnp.einsum("nij,njk->nik", so3_exp(u(ks[2], self.reset_rot)), R)
+        v = v + u(ks[3], self.reset_lin_vel)
+        w = w + u(ks[4], self.reset_ang_vel)
+        noise = (2 * jax.random.uniform(ks[5], (N, J)) - 1) * self.reset_joint_pos
+        if "first_q" in (practice or {}):
+            first, pose = self.practice.first_pose_at(practice, motion, frames)
+            q = jnp.where(first[:, None], pose, q)
+            noise = noise.at[:, self.gap_nets["leg_joints"]].multiply(~first[:, None])
+        q = q + noise
+        if self.reset_joint_vel > 0:
+            qd = qd + (2 * jax.random.uniform(ks[6], (N, J)) - 1) * self.reset_joint_vel
+        rising = self._c("reset_push_rising", -1.0) if push is None else -1.0
+        push = self._c("reset_push", 0.0) if push is None else push
+        if push or rising > 0:  # as after a push: the pose of the reference, but other speeds
+            pushed, *kp = jax.random.split(jax.random.fold_in(ks[6], 1), 4)
+            pushed = jax.random.uniform(pushed, (N, 1)) < (push if rising < 0 else jnp.where(self.rises(motion, frames), rising, push)[:, None])
+            wide = self._c("reset_push_size", 1.0)
+            v, w, qd = (x + pushed * u(k, np.full(x.shape[1], wide * most, np.float32)) for x, k, most in zip((v, w, qd), kp, PUSH))
+        return p, R, v, w, q, qd
+
+    def _kick(self, practice, name):
+        if practice is not None and name in practice:
+            return practice[name], practice["vel_kick_scale"]
+        scale = 1.0 if self.owner is None else getattr(self.owner.cfg, "vel_kick_scale", 1.0)
+        return self._c(name, 0.0), jnp.float32(scale)
+
+    def reference_starts(self, motion, practice, key, xi, horizon: int):
+        """Imagined rollouts that begin where a reset would begin, on a practised or uniform frame of the whole library, without
+        waiting for the simulator to get there. ``xi``: the randomized physics of each rollout."""
+        kf, *ks = jax.random.split(key, 9)
+        f = self.practice.sample(motion, practice, kf, len(xi), imagined=True, spread=bool(self._c("pi_spread", 0) & 2))
+        clip = motion.clip_id[f]
+        f = jnp.maximum(jnp.minimum(f, motion.clip_end[clip] - horizon), motion.clip_start[clip])
+        own = self._c("reset_push_pi", -1.0)
+        p, R, v, w, q, qd = self.noisy_reference(motion, f, ks, practice, **({"push": own} if own >= 0 else {}))
+        share, scale = self._kick(practice, "imag_vel_kick")
+        if not (isinstance(share, float) and share == 0.0):
+            kk_p, kk_v, kk_w, kk_qd = jax.random.split(jax.random.fold_in(key, 1779), 4)
+            rise_vz = float(0.0 if self.owner is None else getattr(self.owner.cfg, "vel_kick_rise", 0.0))
+            km_1d = jax.random.uniform(kk_p, (len(xi),)) < share
+            if rise_vz > 0.0:
+                km_1d = km_1d | (motion.ref_state(f)[2][:, 2] > jnp.float32(rise_vz))
+            km = km_1d[:, None]
+            v = jnp.where(km, v + (2 * jax.random.uniform(kk_v, (len(xi), 3)) - 1) * (jnp.float32(0.6062178) * scale), v)
+            w = jnp.where(km, w + (2 * jax.random.uniform(kk_w, (len(xi), 3)) - 1) * (jnp.float32(1.1951151) * scale), w)
+            qd = jnp.where(km, qd + (2 * jax.random.uniform(kk_qd, (len(xi), qd.shape[1])) - 1) * (jnp.float32(1.5068842) * scale), qd)
+        s = flatten_state((p, R, v, w, jnp.clip(q, self.mdp.kin.q_lo, self.mdp.kin.q_hi), qd))
+        return {"s": s, "a_prev": jnp.zeros_like(q), "xi": xi, "f": f}
 
     def reset_masked(self, motion, st, mask, key, frames=None):
         """Reset the worlds where mask is true onto reference frames (sampled, or ``frames``); others stay bitwise unchanged."""
         N, J = self.N, self.J
         ks = jax.random.split(key, 8)
         if frames is None:
-            frames, bins, w_avg = self.sample_frames(motion, st, ks[0], mask.any())
+            drawn = self.sample_frames(motion, st, ks[0], mask.any())
+            if len(drawn) == 4:
+                frames, bins, w_avg, pool_idx = drawn
+            else:
+                frames, bins, w_avg = drawn
+                pool_idx = None
         else:
             bins, w_avg = motion.frame_bin[frames], st["bin_w_avg"]
-        p, R, v, w, q, qd = motion.ref_state(frames)
-        if not self.eval_mode:
-            u = lambda k, half: (2 * jax.random.uniform(k, (N, half.shape[0])) - 1) * half  # noqa: E731
-            p = p + u(ks[1], self.reset_pos)
-            R = jnp.einsum("nij,njk->nik", so3_exp(u(ks[2], self.reset_rot)), R)
-            v = v + u(ks[3], self.reset_lin_vel)
-            w = w + u(ks[4], self.reset_ang_vel)
-            q = q + (2 * jax.random.uniform(ks[5], (N, J)) - 1) * self.reset_joint_pos
-            if self.reset_joint_vel > 0:
-                qd = qd + (2 * jax.random.uniform(ks[6], (N, J)) - 1) * self.reset_joint_vel
+            pool_idx = jnp.full((N,), -1, jnp.int32) if (self.bones_curriculum and not self.eval_mode) else None
+        is_carried = jnp.zeros((N,), bool)
+        mem_s = None
+        if self.bones_curriculum and not self.eval_mode and self.review_carried_share > 0.0 and pool_idx is not None:
+            kc_pick, kc_draw = jax.random.split(jax.random.fold_in(key, 709))
+            mem_s = self._start_mem.sample(kc_draw, st["start_mem"], N)
+            is_carried = mask & (pool_idx >= 0) & (jax.random.uniform(kc_pick, (N,)) < self.review_carried_share) & mem_s["has_data"]
+            frames = jnp.where(is_carried, mem_s["f"], frames)
+            bins = motion.frame_bin[frames]
+        p, R, v, w, q, qd = motion.ref_state(frames) if self.eval_mode else self.noisy_reference(motion, frames, ks, st.get("practice"))
+        share, scale = (0.0, 1.0) if self.eval_mode else self._kick(st.get("practice"), "real_vel_kick")
+        if not (isinstance(share, float) and share == 0.0):
+            kk_p, kk_v, kk_w, kk_qd = jax.random.split(jax.random.fold_in(key, 1777), 4)
+            rise_vz = float(0.0 if self.owner is None else getattr(self.owner.cfg, "vel_kick_rise", 0.0))
+            km_1d = jax.random.uniform(kk_p, (N,)) < share
+            if rise_vz > 0.0:
+                km_1d = km_1d | (motion.ref_state(frames)[2][:, 2] > jnp.float32(rise_vz))
+            km = km_1d[:, None]
+            v = jnp.where(km, v + (2 * jax.random.uniform(kk_v, (N, 3)) - 1) * (jnp.float32(0.6062178) * scale), v)
+            w = jnp.where(km, w + (2 * jax.random.uniform(kk_w, (N, 3)) - 1) * (jnp.float32(1.1951151) * scale), w)
+            qd = jnp.where(km, qd + (2 * jax.random.uniform(kk_qd, (N, J)) - 1) * (jnp.float32(1.5068842) * scale), qd)
         q = jnp.clip(q, self.mdp.kin.q_lo, self.mdp.kin.q_hi)
+        if self.gap_nets is not None and self.p_init_gap > 0.0 and not self.eval_mode:
+            from .gap_nets import separate_legs_p_init_sparse
+
+            is_frame0 = frames == motion.clip_start[motion.clip_id[frames]]
+            if "first_q" in st.get("practice", {}):  # their legs are apart already
+                is_frame0 &= ~self.practice.first_pose_at(st["practice"], motion, frames)[0]
+            q, _ = separate_legs_p_init_sparse(
+                self.gap_nets, q, self.mdp.kin.q_lo, self.mdp.kin.q_hi, mask & is_frame0 & (~is_carried),
+                start_gap=self.p_init_gap, steps=12, cap=128,
+            )
         d, d1 = mask, mask[:, None]
         data = st["data"]
         qpos = _set_cols(data.qpos, [(slice(self.fq, self.fq + 3), p), (slice(self.fq + 3, self.fq + 7), mat_to_quat(R)), (self.qadr, q)])
         qvel = _set_cols(data.qvel, [(slice(self.fd, self.fd + 3), v), (slice(self.fd + 3, self.fd + 6), mv3(tr3(R), w)), (self.dadr, qd)])
         ctrl = _set_cols(data.ctrl, [(self.act, q)])
+        if mem_s is not None:
+            qpos = jnp.where(is_carried[:, None], mem_s["qpos"], qpos)
+            qvel = jnp.where(is_carried[:, None], mem_s["qvel"], qvel)
+            ctrl_c = _set_cols(data.ctrl, [(self.act, mem_s["qpos"][:, self.qadr])])
+            ctrl = jnp.where(is_carried[:, None], ctrl_c, ctrl)
         data = data.replace(qpos=jnp.where(d1, qpos, data.qpos), qvel=jnp.where(d1, qvel, data.qvel), ctrl=jnp.where(d1, ctrl, data.ctrl),
                             qacc_warmstart=jnp.where(d1, 0.0, data.qacc_warmstart), time=jnp.where(d, 0.0, data.time))  # fmt: skip
         xi = st["xi"]
@@ -488,10 +724,17 @@ class Sim:
             new = (2 * jax.random.uniform(ks[7], (N, J)) - 1) * L.offset_half
             xi = xi.at[:, L.joint_offset].set(jnp.where(d1, new, xi[:, L.joint_offset]))
         a_init = (q - self.default_q - xi[:, self.layout.joint_offset]) / self.alpha if self.settled_starts else 0.0
+        if mem_s is not None:
+            a_base = jnp.broadcast_to(jnp.asarray(a_init, jnp.float32), (N, J))
+            a_init = jnp.where(is_carried[:, None], mem_s["a_prev"], a_base)
         out = {**st, "data": data, "xi": xi, "bin_w_avg": w_avg,
                "f": jnp.where(d, frames, st["f"]), "ep_step": jnp.where(d, 0, st["ep_step"]),
                "a_prev": jnp.where(d1, a_init, st["a_prev"]), "start_bin": jnp.where(d, bins, st["start_bin"]),
                "ep_disc_ret": jnp.where(d, 0.0, st["ep_disc_ret"]), "ep_ret": jnp.where(d, 0.0, st["ep_ret"])}  # fmt: skip
+        if "peak" in st:
+            out["peak"] = jnp.where(d, 0., st["peak"])
+        if pool_idx is not None:
+            out["env_pool_idx"] = jnp.where(d, pool_idx, st["env_pool_idx"])
         if self.track_prev2:
             out["a_prev2"] = jnp.where(d1, a_init, st["a_prev2"])
         if self.delay_max_substeps > 0:
@@ -521,6 +764,7 @@ class Sim:
 
     def physics(self, model_b, data, target, xi=None, a_seq=None, delay_sub=None, kp_s=None, kd_s=None):
         """PD targets in, 4 physics substeps per world (per-world friction and CoM through the batched model)."""
+        from mujoco import mjx
         if self.thin is not None and not self.substep_act:
             ctrl = data.ctrl.at[:, self.act].set(target)
             q, v, w = self.thin.call(data.qpos, data.qvel, data.qacc_warmstart, ctrl, model_b.geom_friction, model_b.body_ipos)
@@ -577,11 +821,11 @@ class Sim:
             a_eff = a
         S1 = self.state(data)
         f1 = f + 1
-        # lean (PROBE track, --eprobe_lean): no reward, for probe sweeps, which read only the termination
+        # lean (--eprobe_lean): no reward, for probe sweeps, which read only the termination
         if lean:
             r = jnp.zeros(a.shape[0], jnp.float32)
-        elif self.mdp.obs_mode == "default" and os.environ.get("XMIMIC_KIN_SOA", "0") == "1" and (self.eval_mode or self.N >= 3072):
-            # TRACK PHYSICS generation 14: one array per component and world.
+        elif not getattr(motion, "is_compact", False) and self.mdp.obs_mode == "default" and os.environ.get("XMIMIC_KIN_SOA", "0") == "1" and (self.eval_mode or self.N >= 3072):
+            # one array per component and world.
             # A training simulator takes it from 3072 worlds on only: below, XLA cuts this graph into other kernels (the joint
             # gathers and the kinematic chain inside several of them) and the step is slower than with reward() (2048 worlds on
             # an L40S: 3.07 against 1.88 ms). A simulator with eval_mode (the probe sweeps) keeps it at every world count, so
@@ -589,9 +833,14 @@ class Sim:
             r = self.mdp.reward_soa(motion, S1, f1, a, a_prev)
         else:
             r = self.mdp.reward(motion, S1, f1, a, a_prev)
-        term = self.mdp.termination(motion, S1, f1, rot=0.0 if (self.eval_mode or self.mdp.obs_mode == "tilt") else self._c("term_rot", 0.0))  # TRACK XSLAYOUT: term_rot
+        term = self.mdp.termination(motion, S1, f1, rot=0.0 if (self.eval_mode or self.mdp.obs_mode == "tilt") else self._c("term_rot", 0.0))  # term_rot
         timeout = (f1 >= motion.clip_end[motion.clip_id[f]]) | (ep_step + 1 >= self._cap())
         done = term | timeout
+        if "peak" in st:
+            rp, rR = motion.ref_root(f1)
+            height = jnp.abs(rp[..., 2] - S1[0][..., 2]) / TERM_HEIGHT
+            tilt = jnp.abs(rR[..., 2, 2] - S1[1][..., 2, 2]) / TERM_TILT
+            st = {**st, "peak": jnp.maximum(st["peak"], jnp.maximum(height, tilt))}
         out = {"s": flatten_state(S), "a": a_eff, "a_prev": a_prev, "f": f, "s1": flatten_state(S1), "r": r, "term": term,
                "done": done, "ep_step": ep_step, "xi": xi, "cut": done}  # fmt: skip
         if self.track_prev2:
@@ -614,16 +863,33 @@ class Sim:
         T = st["ep_step"].astype(jnp.float32)
         boot = jnp.where(term, 0.0, self.gamma**T * (st["ep_ret"] / T) / (1 - self.gamma))
         G = st["ep_disc_ret"] + boot
-        st = {**st, "bin_G": _bin_ema_w(st["bin_G"], st["start_bin"], G, dw, self._c("bin_ema", 0.8))}
-        if self.fail_reset > 0:
-            fb = motion.frame_bin[jnp.minimum(f, motion.num_frames - 1)]
-            fd = self._c("fail_decay", 0.999)
-            bf = jnp.where(done.any(), st["bin_fail"] * (0.999 if isinstance(fd, float) and fd == 0.999 else fd), st["bin_fail"])
-            st["bin_fail"] = _bin_ema_w(bf, fb, term.astype(jnp.float32), dw, 0.9)
-        ds = self._c("def_share", 0.0)
-        if not (isinstance(ds, float) and ds == 0.0):  # PROBE generation 11: the dense step-reward statistic
-            rb = motion.frame_bin[jnp.minimum(f, motion.num_frames - 1)]
-            st["bin_r"] = _bin_ema_w(st["bin_r"], rb, out["r"] / MAX_STEP_REWARD, jnp.ones_like(dw), 0.9)
+        if self.practice is not None and not self.eval_mode:
+            st = {**st, "practice": self.practice.update(motion, st["practice"], f, T, term, done, peak=st.get("peak"))}
+        elif self.bones_curriculum and not self.eval_mode:
+            from . import bones_curriculum as bc
+
+            rev_a, rev_b = bc.thompson_update_masked(
+                st["rev_alpha"], st["rev_beta"], st["env_pool_idx"], term, done & (st["env_pool_idx"] >= 0)
+            )
+            f_safe = jnp.minimum(st["f"], motion.num_frames - 1)
+            cend = motion.clip_end[motion.clip_id[f_safe]]
+            push_ok = (
+                (~done) & (~term) & (st["ep_step"] > 10) & ((st["ep_step"] % 25) == 0)
+                & (st["f"] < cend - 50) & (((jnp.arange(self.N, dtype=jnp.int32) + st["ep_step"]) % 16) == 0)
+            )
+            smem = self._start_mem.push(st["start_mem"], st["data"].qpos, st["data"].qvel, st["a_prev"], st["f"], push_ok)
+            st = {**st, "rev_alpha": rev_a, "rev_beta": rev_b, "start_mem": smem}
+        else:
+            st = {**st, "bin_G": _bin_ema_w(st["bin_G"], st["start_bin"], G, dw, self._c("bin_ema", 0.8))}
+            if self.fail_reset > 0:
+                fb = motion.frame_bin[jnp.minimum(f, motion.num_frames - 1)]
+                fd = self._c("fail_decay", 0.999)
+                bf = jnp.where(done.any(), st["bin_fail"] * (0.999 if isinstance(fd, float) and fd == 0.999 else fd), st["bin_fail"])
+                st["bin_fail"] = _bin_ema_w(bf, fb, term.astype(jnp.float32), dw, 0.9)
+            ds = self._c("def_share", 0.0)
+            if not (isinstance(ds, float) and ds == 0.0):  # PROBE generation 11: the dense step-reward statistic
+                rb = motion.frame_bin[jnp.minimum(f, motion.num_frames - 1)]
+                st["bin_r"] = _bin_ema_w(st["bin_r"], rb, out["r"] / MAX_STEP_REWARD, jnp.ones_like(dw), 0.9)
         stats = {"n_done": dw.sum(), "ep_len_sum": (T * dw).sum(), "ep_ret_norm_sum": (st["ep_ret"] / (T * MAX_STEP_REWARD) * dw).sum(),
                  "term_sum": term.astype(jnp.float32).sum()}  # fmt: skip
         new = self.reset_masked(motion, st, done, key)
@@ -639,7 +905,7 @@ class Sim:
 
 def _bin_ema_w(stat, bins, x, wt, old: float):
     """Per-bin exponential average of x over the weighted samples that fall into each bin; bins without samples keep stat."""
-    if os.environ.get("XMIMIC_TAIL_LEAN", "0") == "1":  # TRACK PHYSICS generation 12: one scatter for both sums
+    if os.environ.get("XMIMIC_TAIL_LEAN", "0") == "1":  # one scatter for both sums
         both = jnp.zeros(stat.shape + (2,), stat.dtype).at[bins].add(jnp.stack((x * wt, wt), -1))
         sums, cnt = both[:, 0], both[:, 1]
     else:

@@ -22,17 +22,47 @@ BF16 = jnp.bfloat16
 MM_OUT = jnp.float32
 
 
-# ---------------------------------------------------------------- TRACK NN options (set by configure, like MM_OUT)
+# ---------------------------------------------------------------- options (set by configure, like MM_OUT)
 ACTS = {"elu": jax.nn.elu, "silu": jax.nn.silu, "gelu": jax.nn.gelu, "relu": jax.nn.relu, "mish": jax.nn.mish, "tanh": jnp.tanh}
 PI_ACT, WM_ACT, CRITIC_ACT = jax.nn.elu, jax.nn.silu, jax.nn.elu
 NORM_EPS = 1e-5
+PI_SKIP = 0  # goal numbers that go to the decoder directly (--pi_skip frames of 73)
 
 
 def configure(cfg):
     """Set the activations from a Config or from a checkpoint's args dict (runs without these fields keep the defaults)."""
-    global PI_ACT, WM_ACT, CRITIC_ACT
+    global PI_ACT, WM_ACT, CRITIC_ACT, PI_SKIP, PI_GATE, PI_RES, GOAL_IN, PBODY
     get = (lambda k, d: cfg.get(k, d)) if isinstance(cfg, dict) else (lambda k, d: getattr(cfg, k, d))
     PI_ACT, WM_ACT, CRITIC_ACT = ACTS[get("pi_act", "elu")], ACTS[get("wm_act", "silu")], ACTS[get("critic_act", "elu")]
+    PI_SKIP = 73 * int(get("pi_skip", 0))
+    PI_GATE, GOAL_IN = int(get("pi_gate", 0) or 0), int(get("z_dim", 32)) + PI_SKIP
+    PI_RES = bool(int(get("pi_res", 0) or 0))
+    PBODY = None
+    if int(get("pi_body", 0) or 0):
+        from .model import load_meta
+        from .pi_body import PolicyBody
+
+        PBODY = PolicyBody(load_meta(), int(get("pi_body", 0)))
+
+
+PBODY = None  # --pi_body
+PI_GATE, GOAL_IN = 0, 32  # --pi_gate; numbers of the decoder's input that come from the goal
+PI_RES = False  # --pi_res
+
+
+def gate(x, g):
+    """1 + tanh(the goal part of the decoder's input @ g)"""
+    return 1.0 + jnp.tanh(jnp.dot(x[..., : g.shape[0]].astype(BF16), g.astype(BF16), preferred_element_type=MM_OUT).astype(jnp.float32))
+
+
+def fold(x, n):
+    """x (..., m) onto n numbers without weights. The two halves stay halves, so it commutes with the mirror (which swaps the halves of a hidden layer)."""
+    m, lead = x.shape[-1], x.shape[:-1]
+    if m == n:
+        return x
+    if m > n:
+        return x.reshape(*lead, 2, m // n, n // 2).sum(-2).reshape(*lead, n) * jnp.asarray((n / m) ** 0.5, x.dtype)
+    return jnp.concatenate([x.reshape(*lead, 2, m // 2)] * (n // m), -1).reshape(*lead, n) * jnp.asarray((m / n) ** 0.5, x.dtype)
 
 
 def rms_norm(h, g):
@@ -73,18 +103,18 @@ def mlp_init(key, sizes: list[int], layer_norm: bool = False, norm: str = "none"
 
 
 def mlp_pack(layers):
-    """TRACK PHYSICS generation 24: the part of mlp_apply that does not change while the weights stay (a collection loop):
+    """the part of mlp_apply that does not change while the weights stay (a collection loop):
     every weight as bf16 with the zero rows and zero columns that XLA adds for its GEMM (each side to a multiple of 8).
     Done once in front of the loop, a step then has no cast and no pad kernel of a weight. The numbers are the same."""
     return [{**layer, "w": jnp.pad(layer["w"].astype(BF16), ((0, -layer["w"].shape[0] % 8), (0, -layer["w"].shape[1] % 8)))}
             for layer in layers]  # fmt: skip
 
 
-def mlp_apply(layers, x, act, out_dtype=jnp.float32):
+def mlp_apply(layers, x, act, out_dtype=jnp.float32, res=False):
     """Linear (bf16 matmul) -> [LayerNorm] -> activation for every layer but the last."""
     h = x
     for i, layer in enumerate(layers):
-        w, nb = layer["w"], layer["b"].shape[0]
+        prev, w, nb = h, layer["w"], layer["b"].shape[0]
         if w.shape[0] > h.shape[-1]:  # a weight of mlp_pack: its zero rows meet zero columns of the input
             h = jnp.pad(h, [(0, 0)] * (h.ndim - 1) + [(0, w.shape[0] - h.shape[-1])])
         h = jnp.dot(h.astype(BF16), w.astype(BF16), preferred_element_type=MM_OUT)
@@ -102,11 +132,15 @@ def mlp_apply(layers, x, act, out_dtype=jnp.float32):
         elif "dyt_a" in layer:
             h = dyt(h, layer["dyt_a"], layer["dyt_g"], layer["dyt_b"])
         h = act(h)
+        if res and i:
+            h = h + fold(prev, nb)
+        if "g" in layer:  # --pi_gate
+            h = h * gate(x, layer["g"])
 
 
-def muon_mask(layers):
-    """True for the hidden weight matrices (every Linear except the first and last), as blinkmimic.optim.MuonAdam."""
-    return [{k: (k == "w" and 0 < i < len(layers) - 1) for k in layer} for i, layer in enumerate(layers)]
+def muon_mask(layers, include_in: bool = False):
+    """True for the hidden weight matrices (and i == 0 when include_in is True), matching blinkmimic.optim.MuonAdam by default."""
+    return [{k: (k == "w" and (include_in or 0 < i) and i < len(layers) - 1) or k == "g" for k in layer} for i, layer in enumerate(layers)]
 
 
 # ---------------------------------------------------------------- running normalizer
@@ -129,7 +163,7 @@ def rn_update(st, x, max_count: float = 2e8):
 
 
 def rn_update_fused(st, x, count=None, max_count: float = 2e8):
-    """rn_update with ONE reduction kernel (TRACK PHYSICS generation 12, XMIMIC_RN_FUSE=1): the sums of (x - c) and
+    """rn_update with ONE reduction kernel (XMIMIC_RN_FUSE=1): the sums of (x - c) and
     (x - c)^2 around the running mean c in one variadic reduce. In real numbers the same batch mean and variance
     (var = E[(x - c)^2] - (m - c)^2), so the same merge. ``count`` = a running count shared by several normalizers that
     are always updated together (collect_step's five): then no count kernel of its own is emitted."""
@@ -146,12 +180,13 @@ def rn_update_fused(st, x, count=None, max_count: float = 2e8):
     mean = c + delta * n / tot
     var = (st["var"] * cnt + v * n + delta**2 * cnt * n / tot) / tot
     live = (cnt < max_count) & jnp.all(jnp.isfinite(mean)) & jnp.all(jnp.isfinite(var))
-    return {"mean": jnp.where(live, mean, c), "var": jnp.where(live, var, st["var"]), "count": jnp.where(live, tot, cnt)}
+    # Roundoff in the difference of moments can make a nearly constant column negative.
+    return {"mean": jnp.where(live, mean, c), "var": jnp.where(live, jnp.maximum(var, 0.0), st["var"]), "count": jnp.where(live, tot, cnt)}
 
 
 def rn_update_packed(sts, xs, count, max_count: float = 2e8):
     """rn_update_fused for several normalizers that see the same rows and share the running ``count``: the inputs side by
-    side along the feature axis, so ONE subtract kernel, ONE reduce and ONE merge for all (TRACK PHYSICS generation 20).
+    side along the feature axis, so ONE subtract kernel, ONE reduce and ONE merge for all.
     Every column sees the same sums as in rn_update_fused: bitwise equal."""
     x = jnp.concatenate([v.reshape(-1, v.shape[-1]).astype(jnp.float32) for v in xs], -1)
     st = {"mean": jnp.concatenate([s["mean"] for s in sts]), "var": jnp.concatenate([s["var"] for s in sts])}
@@ -181,8 +216,16 @@ def wm_init(key, in_dim: int, out_dim: int, hidden=(1024, 1024, 1024), norm: str
     return {"net": layers}, {"in_norm": rn_init(in_dim), "out_norm": rn_init(out_dim), "inc_norm": rn_init(out_dim)}
 
 
+BODY = None  # body_features.BodyFeatures with --wm_body: further inputs of the world model
+
+
 def wm_inputs(S, a, xi_n, strapdown: bool = False):
-    return jnp.concatenate((invariant_features(S, strapdown=strapdown), a, xi_n), -1)
+    x = jnp.concatenate((invariant_features(S, strapdown=strapdown), a, xi_n), -1)
+    if BODY is None:
+        return x
+    from .fast_nets import pack_state
+
+    return jnp.concatenate((x, BODY(pack_state(S), a, xi_n)), -1)
 
 
 def _drift(S, v1, w1, qd1, dt, strapdown: bool = False):
@@ -237,31 +280,52 @@ def state_error(S_hat, S, strapdown: bool = False):
 def pi_init(key, obs_dim: int, goal_dim: int, act_dim: int, hist: int, z_dim: int = 32,
             enc_hidden=(2048, 1024, 512, 256), dec_hidden=(2048, 1024, 512, 256), norm: str = "none", out_gain: float = 0.01):  # fmt: skip
     ke, kd = jax.random.split(key)
-    enc = mlp_init(ke, [goal_dim, *enc_hidden, z_dim], norm=norm)
-    dec = mlp_init(kd, [z_dim + obs_dim * hist, *dec_hidden, act_dim], norm=norm)
+    from .pi_body import DEC, ENC
+
+    enc = mlp_init(ke, [goal_dim + (ENC if PBODY and PBODY.far else 0), *enc_hidden, z_dim], norm=norm)
+    dec = mlp_init(kd, [z_dim + PI_SKIP + obs_dim * hist + (DEC if PBODY and PBODY.near else 0), *dec_hidden, act_dim], norm=norm)
     dec[-1]["w"] = dec[-1]["w"] * out_gain
     dec[-1]["b"] = jnp.zeros_like(dec[-1]["b"])
+    for i in range(min(PI_GATE, len(dec) - 1)):
+        dec[i]["g"] = jnp.zeros((GOAL_IN, dec[i]["b"].shape[0]))
     return {"enc": enc, "dec": dec}, {"obs_norm": rn_init(obs_dim), "goal_norm": rn_init(goal_dim)}
 
 
 def pi_encode(params, bufs, goal):
-    return jnp.tanh(mlp_apply(params["enc"], rn_apply(bufs["goal_norm"], goal), PI_ACT))
+    g = rn_apply(bufs["goal_norm"], goal)
+    x = jnp.concatenate((g, PBODY.goal(goal)[0]), -1) if PBODY and PBODY.far else g
+    return with_skip(jnp.tanh(mlp_apply(params["enc"], x, PI_ACT)), g)
 
 
-def pi_apply(params, bufs, obs_hist, goal, ref, z=None):
-    """a = dec(enc(g), o_{t-9..t}) + (q_ref(f+1) - q0) / alpha (--pi_ref_skip); ref = (goal offset of q(f+1), q0, alpha)."""
-    off, q0, alpha = ref
+def with_skip(z, g):
+    """The goal part of the decoder's input: the encoding, and with --pi_skip the next frames of the normalized goal themselves."""
+    return jnp.concatenate((z, g[..., :PI_SKIP]), -1) if PI_SKIP else z
+
+
+def _ref_prior(goal, ref, J: int):
+    off, q0, alpha = ref[:3]
+    q_ref = goal[..., off : off + J]
+    if len(ref) == 5 and float(ref[3]) > 0.0:
+        rho, kd_over_kp = ref[3], ref[4]
+        qd_ref = goal[..., off + J : off + 2 * J] * jnp.float32(10.0)
+        return (q_ref - q0 + jnp.float32(rho) * kd_over_kp * qd_ref) / alpha
+    return (q_ref - q0) / alpha
+
+
+def pi_apply(params, bufs, obs_hist, goal, ref, z=None, native=False):
+    """a = dec(enc(g), o_{t-9..t}) + prior(goal, ref); ref = (off, q0, alpha[, rho, kd_over_kp]). native: the body coordinates of --pi_body by our kernel, only on the card."""
     o = rn_apply(bufs["obs_norm"], obs_hist).reshape(obs_hist.shape[:-2] + (-1,))
     if z is None:
         z = pi_encode(params, bufs, goal)
-    a = mlp_apply(params["dec"], jnp.concatenate((z, o), -1), PI_ACT)
-    J = a.shape[-1]
-    return a + (goal[..., off : off + J] - q0) / alpha
+    x = (z, o, PBODY.now(obs_hist[..., -1, :], PBODY.goal(goal, native)[1], native)) if PBODY and PBODY.near else (z, o)
+    a = mlp_apply(params["dec"], jnp.concatenate(x, -1), PI_ACT, res=PI_RES)
+    return a + _ref_prior(goal, ref, a.shape[-1])
 
 
 def pi_apply_with_last_h(params, bufs, obs_hist, goal, ref, z=None):
+    assert not PBODY, "--pi_body is not built into the weight-space exploration"
+    assert not PI_RES, "--pi_res is not built into the weight-space exploration"
     """Like pi_apply, also returning the decoder's last hidden activation h_last for PSSVF weight-space exploration."""
-    off, q0, alpha = ref
     o = rn_apply(bufs["obs_norm"], obs_hist).reshape(obs_hist.shape[:-2] + (-1,))
     if z is None:
         z = pi_encode(params, bufs, goal)
@@ -275,8 +339,7 @@ def pi_apply_with_last_h(params, bufs, obs_hist, goal, ref, z=None):
     if w.shape[1] > nb:
         a = a[..., :nb]
     a = a.astype(jnp.float32) + layer["b"]
-    J = a.shape[-1]
-    return a + (goal[..., off : off + J] - q0) / alpha, h_last
+    return a + _ref_prior(goal, ref, a.shape[-1]), h_last
 
 
 # ---------------------------------------------------------------- HL-Gauss distributional helpers (ref XOmnia cefb34a)
@@ -310,9 +373,11 @@ def hlg_logits_to_v(logits, v_min: float, v_max: float, num_atoms: int | None = 
 
 
 def hlg_prior_last_layer(w, b, target_v: float, v_min: float, v_max: float, num_atoms: int, sigma_ratio: float = 0.75):
-    p0 = hl_gauss_targets(jnp.float32(target_v), v_min=v_min, v_max=v_max, num_atoms=num_atoms, sigma_ratio=sigma_ratio)
-    b0 = jnp.log(p0 + jnp.float32(1e-6))
-    b0 = (b0 - jnp.mean(b0)).astype(b.dtype)
+    # Keep eager rounding of the HL-Gauss prior when the outer initializer is jitted.
+    with jax.ensure_compile_time_eval():
+        p0 = hl_gauss_targets(jnp.float32(target_v), v_min=v_min, v_max=v_max, num_atoms=num_atoms, sigma_ratio=sigma_ratio)
+        b0 = jnp.log(p0 + jnp.float32(1e-6))
+        b0 = (b0 - jnp.mean(b0)).astype(b.dtype)
     return jnp.zeros_like(w), b0
 
 

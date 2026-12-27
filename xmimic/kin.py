@@ -51,7 +51,7 @@ class Kinematics:
         self.q_hi = np.asarray(meta["q_hi"], np.float32)
 
     def forward_soa(self, p, R, v, w, q, qd):
-        """TRACK PHYSICS generation 14 (XMIMIC_KIN_SOA=1). forward() on one array per component: p, v, w are lists of 3 arrays,
+        """(XMIMIC_KIN_SOA=1). forward() on one array per component: p, v, w are lists of 3 arrays,
         R a list of 9 (row-major), q and qd functions joint -> array, every array of the batch shape. Returns per BODY the
         lists P[i] (3), Rs[i] (9), V[i] (3), W[i] (3). The same formulas and the same order of the three-term sums as
         forward(). Every operation is elementwise at the same index, so XLA can keep the whole chain in one kernel."""

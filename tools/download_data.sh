@@ -18,3 +18,4 @@ done
 echo "$(ls data/lafan1_g1 | wc -l | tr -d ' ') clips, $(ls assets/g1/assets/meshes | wc -l | tr -d ' ') meshes"
 if command -v sha256sum >/dev/null; then sha256sum -c --quiet tools/data_sha256.txt; else shasum -a 256 -c --quiet tools/data_sha256.txt; fi
 echo "checksums OK"
+"${PY_TRAIN:-python}" tools/pack_lafan.py

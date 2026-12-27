@@ -1,4 +1,4 @@
-// TRACK LEARNER (xm campaign): own CUDA kernels for the fast learner, called from the JAX programs through the XLA FFI.
+// Own CUDA kernels for the fast learner, called from the JAX programs through the XLA FFI.
 // Kernels are CUDA C source compiled by NVRTC at the first call (no nvcc needed) and launched with the driver API on the
 // stream that XLA hands to the handler. The handlers only launch kernels on that stream, so XLA can record them into its
 // CUDA graphs (register them with the command-buffer trait, xmimic/ffi_kernels.py).
@@ -19,6 +19,7 @@
 #include <string>
 
 #include "xla/ffi/api/ffi.h"
+#include "xm_ptx_cache.hpp"
 
 namespace ffi = xla::ffi;
 
@@ -536,7 +537,7 @@ __device__ __forceinline__ float xm_elu(float x) {
   if (x > -1e-3f) return x + 0.5f * x * x;
   return __expf(x) - 1.0f;
 }
-extern "C" __global__ void xm_bias_elu_fwd_v8(const u16* __restrict__ u, const float* __restrict__ b, u16* __restrict__ a, int B, int N, int RB) {
+extern "C" __global__ void xm_bias_elu_fwd_v8(const u16* u, const float* __restrict__ b, u16* a, int B, int N, int RB) {
   const int nv = N >> 3, tx = blockIdx.x * blockDim.x + threadIdx.x;
   if (tx >= nv) return;
   const int col = tx * 8;
@@ -553,7 +554,7 @@ extern "C" __global__ void xm_bias_elu_fwd_v8(const u16* __restrict__ u, const f
     st_bf16x8(a + off, ov);
   }
 }
-extern "C" __global__ void xm_bias_elu_bwd_v8(const u16* __restrict__ da, const u16* __restrict__ a, u16* __restrict__ du, unsigned long long nvec) {
+extern "C" __global__ void xm_bias_elu_bwd_v8(const u16* da, const u16* __restrict__ a, u16* du, unsigned long long nvec) {
   const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= nvec) return;
   const size_t off = (size_t)i * 8;
@@ -653,6 +654,40 @@ extern "C" __global__ void xm_gclip_med_scale(const float* __restrict__ n, const
     }
   }
 }
+extern "C" __global__ void xm_gclip_rms_scale(const float* __restrict__ n, const float* __restrict__ kp, float* __restrict__ s_out, int B) {
+  __shared__ float sh[8];
+  __shared__ int s_nan;
+  __shared__ float s_num;
+  const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, nw = blockDim.x >> 5;
+  if (tid == 0) s_nan = 0;
+  __syncthreads();
+  float acc = 0.f;
+  int loc_nan = 0;
+  for (int i = tid; i < B; i += 256) {
+    float v = n[i];
+    if (isnan(v)) loc_nan = 1;
+    acc += v * v;
+  }
+  if (loc_nan) atomicOr(&s_nan, 1);
+  float tot = bsum(acc, sh, lane, wid, nw);
+  __syncthreads();
+  if (tid == 0) {
+    float rms = s_nan ? __int_as_float(0x7fc00000) : sqrtf(tot / (float)B + 1e-30f);
+    s_num = (*kp) * rms;
+  }
+  __syncthreads();
+  const float num = s_num;
+  const int has_nan = s_nan;
+  for (int i = tid; i < B; i += 256) {
+    float v = n[i];
+    if (has_nan || isnan(v)) {
+      s_out[i] = __int_as_float(0x7fc00000);
+    } else {
+      float q = num / (v + 1e-30f);
+      s_out[i] = isnan(q) ? __int_as_float(0x7fc00000) : (q < 1.0f ? q : 1.0f);
+    }
+  }
+}
 extern "C" __global__ void xm_gclip_apply4(const void* g0, void* o0, int W0, const void* g1, void* o1, int W1,
     const void* g2, void* o2, int W2, const void* g3, void* o3, int W3, int bf_mask, const float* __restrict__ s_in, int B) {
   const int row = blockIdx.x;
@@ -716,33 +751,67 @@ extern "C" __global__ void xm_hn_shift_bwd(const u16* __restrict__ dhn1, u16* __
     else do1n[(size_t)row * D + (c - keep)] = bf2f(dhn1[base + c]);
   }
 }
+// Fused step glue with --wm_body: xw_bf16 = bf16(concat(ft, (a - a_m) * a_inv, xi_norm, bf)).
+extern "C" __global__ void xm_dec_to_wm_body_fwd(const float* __restrict__ a, const float* __restrict__ ft,
+    const float* __restrict__ a_m, const float* __restrict__ a_inv, const float* __restrict__ xi, const float* __restrict__ bf,
+    u16* __restrict__ xw, int B, int NF, int J, int NX, int NB) {
+  const int row = blockIdx.x;
+  if (row >= B) return;
+  const int W = NF + J + NX + NB;
+  const size_t wo = (size_t)row * W;
+  for (int c = threadIdx.x; c < W; c += blockDim.x) {
+    if (c < NF) {
+      xw[wo + c] = f2bf(ft[(size_t)row * NF + c]);
+    } else if (c < NF + J) {
+      const int j = c - NF;
+      xw[wo + c] = f2bf((a[(size_t)row * J + j] - a_m[j]) * a_inv[j]);
+    } else if (c < NF + J + NX) {
+      xw[wo + c] = f2bf(xi[(size_t)row * NX + (c - NF - J)]);
+    } else {
+      xw[wo + c] = f2bf(bf[(size_t)row * NB + (c - NF - J - NX)]);
+    }
+  }
+}
+extern "C" __global__ void xm_dec_to_wm_body_bwd(const u16* __restrict__ dxw, const float* __restrict__ a_inv,
+    float* __restrict__ da, float* __restrict__ dft, float* __restrict__ dbf, int B, int NF, int J, int NX, int NB) {
+  const int row = blockIdx.x;
+  if (row >= B) return;
+  const int W = NF + J + NX + NB;
+  const size_t wo = (size_t)row * W;
+  for (int c = threadIdx.x; c < W; c += blockDim.x) {
+    if (c < NF) {
+      dft[(size_t)row * NF + c] = bf2f(dxw[wo + c]);
+    } else if (c < NF + J) {
+      const int j = c - NF;
+      da[(size_t)row * J + j] = bf2f(dxw[wo + c]) * a_inv[j];
+    } else if (c >= NF + J + NX) {
+      dbf[(size_t)row * NB + (c - NF - J - NX)] = bf2f(dxw[wo + c]);
+    }
+  }
+}
 )KS";
 
 struct Mod {
   CUfunction bwd[4], red, stack, sfwd, sbwd, swmfwd, swmbwd, sfwd_sd, sbwd_sd, swmfwd_sd, swmbwd_sd, rfwd, rbwd, rbwdg, rfwd1, rbwd1, rbwdg1, rfwd384, rbwd384, rbwdg384,
-      rfwdv8, rbwdv8, rbwdgv8, rfwd1v8_512, rbwd1v8_512, rfwd1v8_768, rbwd1v8_768, belu_fwd, belu_bwd, gc_norms4, gc_med, gc_apply4,
-      d2w_fwd, d2w_bwd, hn_fwd, hn_bwd;
+      rfwdv8, rbwdv8, rbwdgv8, rfwd1v8_512, rbwd1v8_512, rfwd1v8_768, rbwd1v8_768, belu_fwd, belu_bwd, gc_norms4, gc_med, gc_rms, gc_apply4,
+      d2w_fwd, d2w_bwd, d2wb_fwd, d2wb_bwd, hn_fwd, hn_bwd;
 };
 static std::mutex MU;
 static std::map<CUcontext, Mod> MODS;
-static std::string PTX, PTX_STEP, ERR;
+static std::vector<char> BIN_MAIN, BIN_STEP;
+static bool BIN_MAIN_CUBIN = false, BIN_STEP_CUBIN = false, BIN_MAIN_HIT = false, BIN_STEP_HIT = false;
+static std::string ERR;
 
 // One NVRTC program per kernel text. The step kernels are built WITHOUT fused multiply-add (the fp32 rounding of XLA's own
 // kernels, same speed. XMK_FMAD=1 allows it). The LayerNorm kernel keeps the compiler default.
-static bool compile_one(const char* text, const char* arch, bool nofma, std::string* ptx, bool fastmath = false) {
+static bool compile_one(const char* tag, const char* text, int ma, int mi, const char* arch, bool nofma, std::vector<char>* bin,
+                        bool* is_cubin, bool* cache_hit, bool fastmath = false) {
   const char* opts[3];
   int nopts = 0;
   opts[nopts++] = arch;
   if (fastmath) opts[nopts++] = "--use_fast_math";
   else if (nofma) opts[nopts++] = "--fmad=false";
-  nvrtcProgram prog;
-  if (nvrtcCreateProgram(&prog, text, "xmk_kernels.cu", 0, nullptr, nullptr) != NVRTC_SUCCESS) { ERR = "nvrtcCreateProgram failed"; return false; }
-  if (nvrtcCompileProgram(prog, nopts, opts) != NVRTC_SUCCESS) {
-    size_t ls = 0; nvrtcGetProgramLogSize(prog, &ls); std::string lg(ls, 0); nvrtcGetProgramLog(prog, &lg[0]);
-    ERR = "NVRTC compile failed: " + lg; return false;
-  }
-  size_t ps = 0; nvrtcGetPTXSize(prog, &ps); ptx->assign(ps, 0); nvrtcGetPTX(prog, &(*ptx)[0]); nvrtcDestroyProgram(&prog);
-  return true;
+  return xm_ptx_cache::load_or_compile(tag, text, ma, mi, nopts, opts, *bin, *is_cubin, *cache_hit, ERR);
 }
 
 static bool compile_ptx(int major, int minor) {
@@ -752,17 +821,19 @@ static bool compile_ptx(int major, int minor) {
   const bool nofma = !(fm != nullptr && fm[0] == '1');
   const char* fmath = getenv("XMK_FASTMATH");
   const bool fastmath = (fmath != nullptr && fmath[0] == '1');
-  if (!compile_one(KSRC, arch, false, &PTX, fastmath) || !compile_one(KSRC_STEP, arch, nofma, &PTX_STEP, fastmath)) { PTX.clear(); return false; }
+  if (!compile_one("xmk_main", KSRC, major, minor, arch, false, &BIN_MAIN, &BIN_MAIN_CUBIN, &BIN_MAIN_HIT, fastmath) ||
+      !compile_one("xmk_step", KSRC_STEP, major, minor, arch, nofma, &BIN_STEP, &BIN_STEP_CUBIN, &BIN_STEP_HIT, fastmath)) {
+    BIN_MAIN.clear();
+    BIN_STEP.clear();
+    return false;
+  }
   return true;
 }
 
-static const Mod* get_mod() {
-  CUcontext ctx = nullptr;
-  if (cuCtxGetCurrent(&ctx) != CUDA_SUCCESS || ctx == nullptr) { ERR = "xmk: no current CUDA context"; return nullptr; }
-  std::lock_guard<std::mutex> lock(MU);
+static const Mod* get_mod_locked(CUcontext ctx) {
   auto it = MODS.find(ctx);
   if (it != MODS.end()) return &it->second;
-  if (PTX.empty()) {
+  if (BIN_MAIN.empty()) {
     CUdevice dev; int ma = 8, mi = 0;
     if (cuCtxGetDevice(&dev) == CUDA_SUCCESS) {
       cuDeviceGetAttribute(&ma, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev);
@@ -773,8 +844,8 @@ static const Mod* get_mod() {
     }
   }
   CUmodule m, ms; Mod md;
-  if (cuModuleLoadData(&ms, PTX_STEP.c_str()) != CUDA_SUCCESS) { ERR = "xmk: cuModuleLoadData failed (step kernels)"; return nullptr; }
-  if (cuModuleLoadData(&m, PTX.c_str()) != CUDA_SUCCESS) { ERR = "xmk: cuModuleLoadData failed"; return nullptr; }
+  if (cuModuleLoadData(&ms, BIN_STEP.data()) != CUDA_SUCCESS) { ERR = "xmk: cuModuleLoadData failed (step kernels)"; return nullptr; }
+  if (cuModuleLoadData(&m, BIN_MAIN.data()) != CUDA_SUCCESS) { ERR = "xmk: cuModuleLoadData failed"; return nullptr; }
   const char* names[4] = {"xm_ln_silu_bwd_c1", "xm_ln_silu_bwd_c2", "xm_ln_silu_bwd_c4", "xm_ln_silu_bwd_c8"};
   for (int i = 0; i < 4; ++i)
     if (cuModuleGetFunction(&md.bwd[i], m, names[i]) != CUDA_SUCCESS) { ERR = "xmk: cuModuleGetFunction failed"; return nullptr; }
@@ -801,9 +872,12 @@ static const Mod* get_mod() {
       cuModuleGetFunction(&md.belu_bwd, m, "xm_bias_elu_bwd_v8") != CUDA_SUCCESS ||
       cuModuleGetFunction(&md.gc_norms4, m, "xm_gclip_norms4") != CUDA_SUCCESS ||
       cuModuleGetFunction(&md.gc_med, m, "xm_gclip_med_scale") != CUDA_SUCCESS ||
+      cuModuleGetFunction(&md.gc_rms, m, "xm_gclip_rms_scale") != CUDA_SUCCESS ||
       cuModuleGetFunction(&md.gc_apply4, m, "xm_gclip_apply4") != CUDA_SUCCESS ||
       cuModuleGetFunction(&md.d2w_fwd, m, "xm_dec_to_wm_fwd") != CUDA_SUCCESS ||
       cuModuleGetFunction(&md.d2w_bwd, m, "xm_dec_to_wm_bwd") != CUDA_SUCCESS ||
+      cuModuleGetFunction(&md.d2wb_fwd, m, "xm_dec_to_wm_body_fwd") != CUDA_SUCCESS ||
+      cuModuleGetFunction(&md.d2wb_bwd, m, "xm_dec_to_wm_body_bwd") != CUDA_SUCCESS ||
       cuModuleGetFunction(&md.hn_fwd, m, "xm_hn_shift_fwd") != CUDA_SUCCESS ||
       cuModuleGetFunction(&md.hn_bwd, m, "xm_hn_shift_bwd") != CUDA_SUCCESS) { ERR = "xmk: cuModuleGetFunction failed (rms/v4 kernels)"; return nullptr; }
   if (cuModuleGetFunction(&md.sfwd, ms, "xm_step_fwd") != CUDA_SUCCESS || cuModuleGetFunction(&md.sbwd, ms, "xm_step_bwd") != CUDA_SUCCESS ||
@@ -813,6 +887,29 @@ static const Mod* get_mod() {
     ERR = "xmk: cuModuleGetFunction failed (step kernels)"; return nullptr;
   }
   return &(MODS[ctx] = md);
+}
+
+static const Mod* get_mod() {
+  CUcontext ctx = nullptr;
+  if (cuCtxGetCurrent(&ctx) != CUDA_SUCCESS || ctx == nullptr) { ERR = "xmk: no current CUDA context"; return nullptr; }
+  std::lock_guard<std::mutex> lock(MU);
+  return get_mod_locked(ctx);
+}
+
+// Pre-populate the disk/memory CUBIN cache and current context modules.
+// Returns bitmask: bit0=main_hit, bit1=step_hit, bit2=main_cubin, bit3=step_cubin, or -1 on error.
+extern "C" int xmk_prewarm() {
+  xm_ptx_cache::ScopedCtx sc;
+  if (!sc.ok) { ERR = "xmk: prewarm could not obtain CUDA context"; return -1; }
+  std::lock_guard<std::mutex> lock(MU);
+  if (get_mod_locked(sc.ctx) == nullptr) return -1;
+  return (BIN_MAIN_HIT ? 1 : 0) | (BIN_STEP_HIT ? 2 : 0) | (BIN_MAIN_CUBIN ? 4 : 0) | (BIN_STEP_CUBIN ? 8 : 0);
+}
+
+extern "C" int xmk_cache_status() {
+  std::lock_guard<std::mutex> lock(MU);
+  if (BIN_MAIN.empty() || BIN_STEP.empty()) return -1;
+  return (BIN_MAIN_HIT ? 1 : 0) | (BIN_STEP_HIT ? 2 : 0) | (BIN_MAIN_CUBIN ? 4 : 0) | (BIN_STEP_CUBIN ? 8 : 0);
 }
 
 static ffi::Error LnSiluBwdImpl(CUstream stream, int32_t cpt, ffi::AnyBuffer da, ffi::AnyBuffer u, ffi::AnyBuffer bd, ffi::AnyBuffer g, ffi::AnyBuffer lb,
@@ -1078,6 +1175,47 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(XmStepWmSdBwd, StepWmSdBwdImpl,
                                   .Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>()
                                   .Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>());
 
+// The launches below without XLA's checks, also for native/rollout.cpp: 0 = done. p_da == nullptr: forward.
+extern "C" int xmk_rms_silu(CUstream stream, void* p_da, void* p_u, void* p_bd, void* p_g, void* rs, void* p_o, int B, int N) {
+  const Mod* m = get_mod();
+  if (m == nullptr) return 1;
+  static const int use_w1 = [] { const char* e = getenv("XMK_W1"); return e != nullptr ? atoi(e) : 0; }();
+  static const int use_v8 = [] { const char* e = getenv("XMK_VEC8"); return e != nullptr ? atoi(e) : 0; }();
+  if (use_w1 >= 2 && (N == 512 || N == 768)) {
+    void* af1[] = {&p_u, &p_bd, &p_g, &p_o, &rs, &B};
+    void* ab1[] = {&p_da, &p_u, &p_bd, &p_g, &rs, &p_o, &B};
+    CUfunction fn = (N == 512) ? (p_da != nullptr ? m->rbwd1v8_512 : m->rfwd1v8_512) : (p_da != nullptr ? m->rbwd1v8_768 : m->rfwd1v8_768);
+    return cuLaunchKernel(fn, B, 1, 1, 32, 1, 1, 0, stream, p_da != nullptr ? ab1 : af1, nullptr) != CUDA_SUCCESS;
+  }
+  if (N == 384 || (use_w1 >= 1 && N == 512)) {
+    void* af1[] = {&p_u, &p_bd, &p_g, &p_o, &rs, &B};
+    void* ab1[] = {&p_da, &p_u, &p_bd, &p_g, &rs, &p_o, &B};
+    CUfunction fn = (N == 384) ? (p_da != nullptr ? m->rbwd384 : m->rfwd384) : (p_da != nullptr ? m->rbwd1 : m->rfwd1);
+    return cuLaunchKernel(fn, B, 1, 1, 32, 1, 1, 0, stream, p_da != nullptr ? ab1 : af1, nullptr) != CUDA_SUCCESS;
+  }
+  if (use_v8 > 0) {
+    int rb = (use_v8 >= 2) ? 1 : 2;
+    void* afv[] = {&p_u, &p_bd, &p_g, &p_o, &rs, &B, &N, &rb};
+    void* abv[] = {&p_da, &p_u, &p_bd, &p_g, &rs, &p_o, &B, &N, &rb};
+    return cuLaunchKernel(p_da != nullptr ? m->rbwdv8 : m->rfwdv8, (B + rb - 1) / rb, 1, 1, N / 8, 1, 1, 0, stream, p_da != nullptr ? abv : afv, nullptr) != CUDA_SUCCESS;
+  }
+  void* af[] = {&p_u, &p_bd, &p_g, &p_o, &rs, &B, &N};
+  void* ab[] = {&p_da, &p_u, &p_bd, &p_g, &rs, &p_o, &B, &N};
+  return cuLaunchKernel(p_da != nullptr ? m->rbwd : m->rfwd, (B + 1) / 2, 1, 1, N / 8, 1, 1, 0, stream, p_da != nullptr ? ab : af, nullptr) != CUDA_SUCCESS;
+}
+extern "C" int xmk_bias_elu(CUstream stream, void* da, void* in, void* bias, void* out, int B, int N) {
+  const Mod* m = get_mod();
+  if (m == nullptr || N % 8) return 1;
+  if (da == nullptr) {
+    int rb = B > 2048 ? 4 : B > 1024 ? 2 : 1, tx = N / 8 < 256 ? N / 8 : 256;  // rows one after the other in a thread, only when the card is full
+    void* args[] = {&in, &bias, &out, &B, &N, &rb};
+    return cuLaunchKernel(m->belu_fwd, (N / 8 + tx - 1) / tx, (B + rb - 1) / rb, 1, tx, 1, 1, 0, stream, args, nullptr) != CUDA_SUCCESS;
+  }
+  unsigned long long n = (unsigned long long)B * N / 8;
+  void* args[] = {&da, &in, &out, &n};
+  return cuLaunchKernel(m->belu_bwd, (unsigned)((n + 255) / 256), 1, 1, 256, 1, 1, 0, stream, args, nullptr) != CUDA_SUCCESS;
+}
+
 // xm_rms_silu_fwd: u (B,N) bf16, bias (N), gain (N) fp32 -> a (B,N) bf16, rs (B) fp32.  xm_rms_silu_bwd: da (B,N) bf16, u, bias, gain,
 // rs -> dh (B,N) bf16. N is a multiple of 256 (8 columns per thread, whole warps), at most 8192. da == nullptr: the forward kernel.
 static ffi::Error RmsSilu(CUstream stream, ffi::AnyBuffer* da, ffi::AnyBuffer u, ffi::AnyBuffer bd, ffi::AnyBuffer g, void* rs, size_t rs_count,
@@ -1087,40 +1225,8 @@ static ffi::Error RmsSilu(CUstream stream, ffi::AnyBuffer* da, ffi::AnyBuffer u,
       !rows_of(g, 1, (int)d[1]) || rs_count != (size_t)d[0] || out->element_count() != u.element_count() || out->element_type() != ffi::DataType::BF16 ||
       (da != nullptr && (da->element_count() != u.element_count() || da->element_type() != ffi::DataType::BF16)))
     return ffi::Error::InvalidArgument("xm_rms_silu: da, u and the output (B,N) bf16 with N=384 or multiple of 256, bias and gain (N) fp32, rs (B) fp32");
-  const Mod* m = get_mod();
-  if (m == nullptr) return ffi::Error::Internal(ERR);
-  int B = (int)d[0], N = (int)d[1];
-  void *p_da = da != nullptr ? da->untyped_data() : nullptr, *p_u = u.untyped_data(), *p_bd = bd.untyped_data(), *p_g = g.untyped_data(), *p_o = out->untyped_data();
-  static const int use_w1 = [] { const char* e = getenv("XMK_W1"); return e != nullptr ? atoi(e) : 0; }();
-  static const int use_v8 = [] { const char* e = getenv("XMK_VEC8"); return e != nullptr ? atoi(e) : 0; }();
-  if (use_w1 >= 2 && (N == 512 || N == 768)) {
-    void* af1[] = {&p_u, &p_bd, &p_g, &p_o, &rs, &B};
-    void* ab1[] = {&p_da, &p_u, &p_bd, &p_g, &rs, &p_o, &B};
-    CUfunction fn = (N == 512) ? (da != nullptr ? m->rbwd1v8_512 : m->rfwd1v8_512) : (da != nullptr ? m->rbwd1v8_768 : m->rfwd1v8_768);
-    if (cuLaunchKernel(fn, B, 1, 1, 32, 1, 1, 0, stream, da != nullptr ? ab1 : af1, nullptr) != CUDA_SUCCESS)
-      return ffi::Error::Internal("xm_rms_silu_w1v8: launch failed");
-    return ffi::Error::Success();
-  }
-  if (N == 384 || (use_w1 >= 1 && N == 512)) {
-    void* af1[] = {&p_u, &p_bd, &p_g, &p_o, &rs, &B};
-    void* ab1[] = {&p_da, &p_u, &p_bd, &p_g, &rs, &p_o, &B};
-    CUfunction fn = (N == 384) ? (da != nullptr ? m->rbwd384 : m->rfwd384) : (da != nullptr ? m->rbwd1 : m->rfwd1);
-    if (cuLaunchKernel(fn, B, 1, 1, 32, 1, 1, 0, stream, da != nullptr ? ab1 : af1, nullptr) != CUDA_SUCCESS)
-      return ffi::Error::Internal("xm_rms_silu_w1: launch failed");
-    return ffi::Error::Success();
-  }
-  if (use_v8 > 0) {
-    int rb = (use_v8 >= 2) ? 1 : 2;
-    void* afv[] = {&p_u, &p_bd, &p_g, &p_o, &rs, &B, &N, &rb};
-    void* abv[] = {&p_da, &p_u, &p_bd, &p_g, &rs, &p_o, &B, &N, &rb};
-    if (cuLaunchKernel(da != nullptr ? m->rbwdv8 : m->rfwdv8, (B + rb - 1) / rb, 1, 1, N / 8, 1, 1, 0, stream, da != nullptr ? abv : afv, nullptr) != CUDA_SUCCESS)
-      return ffi::Error::Internal("xm_rms_silu_v8: launch failed");
-    return ffi::Error::Success();
-  }
-  void* af[] = {&p_u, &p_bd, &p_g, &p_o, &rs, &B, &N};
-  void* ab[] = {&p_da, &p_u, &p_bd, &p_g, &rs, &p_o, &B, &N};
-  if (cuLaunchKernel(da != nullptr ? m->rbwd : m->rfwd, (B + 1) / 2, 1, 1, N / 8, 1, 1, 0, stream, da != nullptr ? ab : af, nullptr) != CUDA_SUCCESS)
-    return ffi::Error::Internal("xm_rms_silu: launch failed");
+  void *p_da = da != nullptr ? da->untyped_data() : nullptr;
+  if (xmk_rms_silu(stream, p_da, u.untyped_data(), bd.untyped_data(), g.untyped_data(), rs, out->untyped_data(), (int)d[0], (int)d[1])) return ffi::Error::Internal("xm_rms_silu: launch failed " + ERR);
   return ffi::Error::Success();
 }
 static ffi::Error RmsSiluFwdImpl(CUstream stream, ffi::AnyBuffer u, ffi::AnyBuffer bd, ffi::AnyBuffer g, ffi::Result<ffi::AnyBuffer> a, ffi::Result<ffi::AnyBuffer> r) {
@@ -1187,12 +1293,7 @@ static ffi::Error BiasEluFwdImpl(CUstream stream, ffi::AnyBuffer u, ffi::AnyBuff
     return ffi::Error::InvalidArgument("xm_bias_elu_fwd: u,a (B,N) bf16 with N%8==0, b (N) fp32");
   const Mod* m = get_mod();
   if (m == nullptr) return ffi::Error::Internal(ERR);
-  int B = (int)d[0], N = (int)d[1], nv = N >> 3, rb = 4;
-  int tx = nv < 256 ? nv : 256;
-  int gx = (nv + tx - 1) / tx, gy = (B + rb - 1) / rb;
-  void *pu = u.untyped_data(), *pb = b.untyped_data(), *pa = a->untyped_data();
-  void* args[] = {&pu, &pb, &pa, &B, &N, &rb};
-  if (cuLaunchKernel(m->belu_fwd, gx, gy, 1, tx, 1, 1, 0, stream, args, nullptr) != CUDA_SUCCESS)
+  if (xmk_bias_elu(stream, nullptr, u.untyped_data(), b.untyped_data(), a->untyped_data(), (int)d[0], (int)d[1]))
     return ffi::Error::Internal("xm_bias_elu_fwd: launch failed");
   return ffi::Error::Success();
 }
@@ -1205,10 +1306,7 @@ static ffi::Error BiasEluBwdImpl(CUstream stream, ffi::AnyBuffer da, ffi::AnyBuf
     return ffi::Error::InvalidArgument("xm_bias_elu_bwd: da,a,du (B,N) bf16 with N%8==0");
   const Mod* m = get_mod();
   if (m == nullptr) return ffi::Error::Internal(ERR);
-  unsigned long long nvec = (unsigned long long)a.element_count() / 8;
-  void *pd = da.untyped_data(), *pa = a.untyped_data(), *po = du->untyped_data();
-  void* args[] = {&pd, &pa, &po, &nvec};
-  if (cuLaunchKernel(m->belu_bwd, (unsigned)((nvec + 255) / 256), 1, 1, 256, 1, 1, 0, stream, args, nullptr) != CUDA_SUCCESS)
+  if (xmk_bias_elu(stream, da.untyped_data(), a.untyped_data(), nullptr, du->untyped_data(), (int)d[0], (int)d[1]))
     return ffi::Error::Internal("xm_bias_elu_bwd: launch failed");
   return ffi::Error::Success();
 }
@@ -1224,9 +1322,9 @@ static bool gclip_ok_buf(const ffi::AnyBuffer& b, int B, int is_bf16) {
   auto d = b.dimensions();
   return d.size() == 2 && (int)d[0] == B && d[1] >= 1 && b.element_type() == (is_bf16 ? ffi::DataType::BF16 : ffi::DataType::F32);
 }
-static ffi::Error GclipBwd4Impl(CUstream stream, int32_t bf_mask, ffi::AnyBuffer g0, ffi::AnyBuffer g1, ffi::AnyBuffer g2, ffi::AnyBuffer g3,
-                                ffi::AnyBuffer kbuf, ffi::Result<ffi::AnyBuffer> o0, ffi::Result<ffi::AnyBuffer> o1, ffi::Result<ffi::AnyBuffer> o2,
-                                ffi::Result<ffi::AnyBuffer> o3, ffi::Result<ffi::AnyBuffer> norms, ffi::Result<ffi::AnyBuffer> scales) {
+static ffi::Error GclipBwd4Common(CUstream stream, int32_t bf_mask, bool use_rms, ffi::AnyBuffer g0, ffi::AnyBuffer g1, ffi::AnyBuffer g2, ffi::AnyBuffer g3,
+                                  ffi::AnyBuffer kbuf, ffi::Result<ffi::AnyBuffer> o0, ffi::Result<ffi::AnyBuffer> o1, ffi::Result<ffi::AnyBuffer> o2,
+                                  ffi::Result<ffi::AnyBuffer> o3, ffi::Result<ffi::AnyBuffer> norms, ffi::Result<ffi::AnyBuffer> scales) {
   auto d0 = g0.dimensions();
   if (d0.size() != 2 || d0[0] < 1) return ffi::Error::InvalidArgument("xm_gclip_bwd4: g0 must be (B,W0)");
   int B = (int)d0[0];
@@ -1249,12 +1347,22 @@ static ffi::Error GclipBwd4Impl(CUstream stream, int32_t bf_mask, ffi::AnyBuffer
   if (cuLaunchKernel(m->gc_norms4, B, 1, 1, 256, 1, 1, 0, stream, a1, nullptr) != CUDA_SUCCESS)
     return ffi::Error::Internal("xm_gclip_norms4: launch failed");
   void* a2[] = {&pn, &pk, &ps, &B};
-  if (cuLaunchKernel(m->gc_med, 1, 1, 1, 256, 1, 1, 0, stream, a2, nullptr) != CUDA_SUCCESS)
-    return ffi::Error::Internal("xm_gclip_med_scale: launch failed");
+  if (cuLaunchKernel(use_rms ? m->gc_rms : m->gc_med, 1, 1, 1, 256, 1, 1, 0, stream, a2, nullptr) != CUDA_SUCCESS)
+    return ffi::Error::Internal(use_rms ? "xm_gclip_rms_scale: launch failed" : "xm_gclip_med_scale: launch failed");
   void* a3[] = {&pg0, &po0, &W0, &pg1, &po1, &W1, &pg2, &po2, &W2, &pg3, &po3, &W3, &bm, &ps, &B};
   if (cuLaunchKernel(m->gc_apply4, B, 1, 1, 256, 1, 1, 0, stream, a3, nullptr) != CUDA_SUCCESS)
     return ffi::Error::Internal("xm_gclip_apply4: launch failed");
   return ffi::Error::Success();
+}
+static ffi::Error GclipBwd4Impl(CUstream stream, int32_t bf_mask, ffi::AnyBuffer g0, ffi::AnyBuffer g1, ffi::AnyBuffer g2, ffi::AnyBuffer g3,
+                                ffi::AnyBuffer kbuf, ffi::Result<ffi::AnyBuffer> o0, ffi::Result<ffi::AnyBuffer> o1, ffi::Result<ffi::AnyBuffer> o2,
+                                ffi::Result<ffi::AnyBuffer> o3, ffi::Result<ffi::AnyBuffer> norms, ffi::Result<ffi::AnyBuffer> scales) {
+  return GclipBwd4Common(stream, bf_mask, false, g0, g1, g2, g3, kbuf, o0, o1, o2, o3, norms, scales);
+}
+static ffi::Error GclipRmsBwd4Impl(CUstream stream, int32_t bf_mask, ffi::AnyBuffer g0, ffi::AnyBuffer g1, ffi::AnyBuffer g2, ffi::AnyBuffer g3,
+                                   ffi::AnyBuffer kbuf, ffi::Result<ffi::AnyBuffer> o0, ffi::Result<ffi::AnyBuffer> o1, ffi::Result<ffi::AnyBuffer> o2,
+                                   ffi::Result<ffi::AnyBuffer> o3, ffi::Result<ffi::AnyBuffer> norms, ffi::Result<ffi::AnyBuffer> scales) {
+  return GclipBwd4Common(stream, bf_mask, true, g0, g1, g2, g3, kbuf, o0, o1, o2, o3, norms, scales);
 }
 static ffi::Error GclipMedScaleImpl(CUstream stream, ffi::AnyBuffer n, ffi::AnyBuffer kbuf, ffi::Result<ffi::AnyBuffer> s_out) {
   int B = (int)n.element_count();
@@ -1270,6 +1378,10 @@ static ffi::Error GclipMedScaleImpl(CUstream stream, ffi::AnyBuffer n, ffi::AnyB
   return ffi::Error::Success();
 }
 XLA_FFI_DEFINE_HANDLER_SYMBOL(XmGclipBwd4, GclipBwd4Impl,
+                              ffi::Ffi::Bind().Ctx<ffi::PlatformStream<CUstream>>().Attr<int32_t>("bf_mask")
+                                  .Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>()
+                                  .Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>());
+XLA_FFI_DEFINE_HANDLER_SYMBOL(XmGclipRmsBwd4, GclipRmsBwd4Impl,
                               ffi::Ffi::Bind().Ctx<ffi::PlatformStream<CUstream>>().Attr<int32_t>("bf_mask")
                                   .Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>()
                                   .Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>());
@@ -1352,3 +1464,47 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(XmHnShiftFwd, HnShiftFwdImpl,
 XLA_FFI_DEFINE_HANDLER_SYMBOL(XmHnShiftBwd, HnShiftBwdImpl,
                               ffi::Ffi::Bind().Ctx<ffi::PlatformStream<CUstream>>()
                                   .Arg<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>());
+
+
+static ffi::Error DecToWmBodyFwdImpl(CUstream stream, ffi::AnyBuffer a, ffi::AnyBuffer ft, ffi::AnyBuffer a_m,
+                                     ffi::AnyBuffer a_inv, ffi::AnyBuffer xi, ffi::AnyBuffer bf, ffi::Result<ffi::AnyBuffer> xw) {
+  int B = (int)a.dimensions()[0], J = (int)a.dimensions()[1], NF = (int)ft.dimensions()[1], NX = (int)xi.dimensions()[1], NB = (int)bf.dimensions()[1];
+  int W = NF + J + NX + NB;
+  if (B < 1 || W > 2048 || !rows_of(a, B, J) || !rows_of(ft, B, NF) || !rows_of(a_m, 1, J) || !rows_of(a_inv, 1, J) ||
+      !rows_of(xi, B, NX) || !rows_of(bf, B, NB) || xw->element_count() != (size_t)B * W || xw->element_type() != ffi::DataType::BF16)
+    return ffi::Error::InvalidArgument("xm_dec_to_wm_body_fwd: invalid shapes or dtypes");
+  const Mod* m = get_mod();
+  if (m == nullptr) return ffi::Error::Internal(ERR);
+  int tx = W <= 256 ? 256 : 512;
+  void *p0 = a.untyped_data(), *p1 = ft.untyped_data(), *p2 = a_m.untyped_data(), *p3 = a_inv.untyped_data(),
+       *p4 = xi.untyped_data(), *p5 = bf.untyped_data(), *o0 = xw->untyped_data();
+  void* args[] = {&p0, &p1, &p2, &p3, &p4, &p5, &o0, &B, &NF, &J, &NX, &NB};
+  if (cuLaunchKernel(m->d2wb_fwd, B, 1, 1, tx, 1, 1, 0, stream, args, nullptr) != CUDA_SUCCESS)
+    return ffi::Error::Internal("xm_dec_to_wm_body_fwd: launch failed");
+  return ffi::Error::Success();
+}
+static ffi::Error DecToWmBodyBwdImpl(CUstream stream, ffi::AnyBuffer dxw, ffi::AnyBuffer a_inv,
+                                     ffi::Result<ffi::AnyBuffer> da, ffi::Result<ffi::AnyBuffer> dft, ffi::Result<ffi::AnyBuffer> dbf) {
+  int B = (int)dxw.dimensions()[0], W = (int)dxw.dimensions()[1];
+  int J = (int)da->dimensions()[1], NF = (int)dft->dimensions()[1], NB = (int)dbf->dimensions()[1];
+  int NX = W - NF - J - NB;
+  if (B < 1 || NX < 0 || W > 2048 || dxw.element_type() != ffi::DataType::BF16 || dxw.element_count() != (size_t)B * W ||
+      !rows_of(a_inv, 1, J) || !rows_of(*da, B, J) || !rows_of(*dft, B, NF) || !rows_of(*dbf, B, NB))
+    return ffi::Error::InvalidArgument("xm_dec_to_wm_body_bwd: invalid shapes or dtypes");
+  const Mod* m = get_mod();
+  if (m == nullptr) return ffi::Error::Internal(ERR);
+  int tx = W <= 256 ? 256 : 512;
+  void *p0 = dxw.untyped_data(), *p1 = a_inv.untyped_data(), *o0 = da->untyped_data(), *o1 = dft->untyped_data(), *o2 = dbf->untyped_data();
+  void* args[] = {&p0, &p1, &o0, &o1, &o2, &B, &NF, &J, &NX, &NB};
+  if (cuLaunchKernel(m->d2wb_bwd, B, 1, 1, tx, 1, 1, 0, stream, args, nullptr) != CUDA_SUCCESS)
+    return ffi::Error::Internal("xm_dec_to_wm_body_bwd: launch failed");
+  return ffi::Error::Success();
+}
+XLA_FFI_DEFINE_HANDLER_SYMBOL(XmDecToWmBodyFwd, DecToWmBodyFwdImpl,
+                              ffi::Ffi::Bind().Ctx<ffi::PlatformStream<CUstream>>()
+                                  .Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>()
+                                  .Ret<ffi::AnyBuffer>());
+XLA_FFI_DEFINE_HANDLER_SYMBOL(XmDecToWmBodyBwd, DecToWmBodyBwdImpl,
+                              ffi::Ffi::Bind().Ctx<ffi::PlatformStream<CUstream>>()
+                                  .Arg<ffi::AnyBuffer>().Arg<ffi::AnyBuffer>()
+                                  .Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>());

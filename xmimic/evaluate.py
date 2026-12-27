@@ -55,7 +55,7 @@ def main(argv=None):
     files = sorted(glob.glob(os.path.join(args.run_dir, "ckpt_*.npz")))[:: args.every]
     assert files, args.run_dir
     cfg = json.loads(str(np.load(files[0])["meta"]))["args"]
-    nets.configure(cfg)  # TRACK NN: the run's activations
+    nets.configure(cfg)  # the run's activations
     mj, meta = load_model()
     kin = Kinematics(meta)
     feet = [meta["tracked_bodies"].index(b) for b in ("left_ankle_roll_link", "right_ankle_roll_link")]
@@ -73,6 +73,12 @@ def main(argv=None):
         params = jax.tree.map(lambda *x: jnp.stack(x), *[c[0] for c in cks])
         bufs = jax.tree.map(lambda *x: jnp.stack(x), *[c[1] for c in cks])
         sim = Sim(mj, meta, N, None, eval_mode=True, settled_starts=cfg.get("settled_starts", 0))
+        rho = float(cfg.get("action_prior_rho", 0.0))
+        if rho > 0.0:
+            kd_over_kp = (sim.kd / np.maximum(sim.kp, 1e-6)).astype(np.float32)
+            ref_grp = ref + (rho, kd_over_kp)
+        else:
+            ref_grp = ref
         sim.mdp = MDP(kin, meta["default_joint_pos"], feet, sim.layout.dim, obs_mode="default")
         obs_mode = cfg.get("obs_mode", "default")
         obs_mdp = sim.mdp if obs_mode == "default" else MDP(kin, meta["default_joint_pos"], feet, sim.layout.dim, obs_mode=obs_mode)
@@ -84,7 +90,7 @@ def main(argv=None):
         carry = {"st": st, "hist": jnp.broadcast_to(o[:, None], (N, Hh, o.shape[-1])), "ret": jnp.zeros(N), "first": jnp.ones((), bool)}
 
         def act(p, b, h, g):
-            return nets.pi_apply(p, b, h, g, ref)
+            return nets.pi_apply(p, b, h, g, ref_grp)
 
         @jax.jit
         def run(carry, model_b, motion):

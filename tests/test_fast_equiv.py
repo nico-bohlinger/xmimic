@@ -93,11 +93,11 @@ def ln_ref(h, g, b, eps=1e-5):
     return (h - mu) * jax.lax.rsqrt(var + eps) * g + b
 
 
-def torch_autocast_mlp(layers, x, act, *, defer=False, taps=None, out_dtype=jnp.float32, frozen=False):  # frozen: the keyword of fast_nets.mlp_apply, no meaning here
+def torch_autocast_mlp(layers, x, act, *, defer=False, taps=None, out_dtype=jnp.float32, frozen=False, res=False, no_act=False):  # frozen: the keyword of fast_nets.mlp_apply, no meaning here
     """torch.autocast(bfloat16) semantics for an MLP (BlinkMimic --amp bf16), as a precision reference: Linear = bf16 GEMM
     with fp32 accumulation, bias added in bf16, bf16 output; ELU on bf16 tensors; LayerNorm in fp32 on the upcast input.
     JAX's autodiff then runs the backward pass in these dtypes, as torch does."""
-    assert not defer and taps is None
+    assert not defer and taps is None and not res and not no_act
     h, ins = x, []
     for i, layer in enumerate(layers):
         xb = h.astype(jnp.bfloat16)
@@ -116,6 +116,7 @@ class Env:
         self.ref = H.build(XMimic, self.cfg)
         self.fast = H.build(FastXMimic, self.cfg)
         self.consts, self.carry = H.make_state(self.ref)
+        self.carry.setdefault("env", {})  # no simulator state here
         self.fast.pi_mask, self.fast.wm_mask, self.fast.critic_mask = self.ref.pi_mask, self.ref.wm_mask, self.ref.critic_mask
 
 

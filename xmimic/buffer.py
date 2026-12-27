@@ -41,19 +41,58 @@ def _uniform_int(key, n, B):
     return jnp.minimum((jax.random.uniform(key, (B,)) * n).astype(jnp.int32), n - 1)
 
 
-def sample_windows(buf, key, B: int, k: int):
+def sample_windows(buf, key, B: int, k: int, include_f: bool = False, low_share: float = 0.0, far_share: float = 0.0, far=None):
     """B windows of k consecutive steps (B, k, ...) for the world-model loss, and their mask: step j counts while no
-    episode cut happened in steps 0..j-1."""
+    episode cut happened in steps 0..j-1. A window prefers, with chance ``low_share``, the first of 32 draws whose root is
+    below 0.5 m at the start, and with chance ``far_share`` the first of them for which ``far(states, frames)`` holds at the start."""
     kt, ke = jax.random.split(key)
     N = buf["s"].shape[1]
-    t0 = _uniform_int(kt, buf["size"] - k + 1, B)
-    env = jax.random.randint(ke, (B,), 0, N)
+    if low_share > 0 or far_share > 0:
+        t0, env = _uniform_int(kt, buf["size"] - k + 1, 32 * B).reshape(B, 32), jax.random.randint(ke, (B, 32), 0, N)
+        low = buf["s"][_row(buf, t0), env, 2] < 0.5
+        u = jax.random.uniform(jax.random.fold_in(ke, 1), (B,))
+        pick = jnp.where(u < low_share, jnp.argmax(low, 1), 0)
+        if far_share > 0:  # the two shares take different windows
+            at = _row(buf, t0), env
+            pick = jnp.where(u >= 1 - far_share, jnp.argmax(far(buf["s"][at], buf["f"][at]), 1), pick)
+        t0, env = t0[jnp.arange(B), pick], env[jnp.arange(B), pick]
+    else:
+        t0 = _uniform_int(kt, buf["size"] - k + 1, B)
+        env = jax.random.randint(ke, (B,), 0, N)
     rows = _row(buf, t0[:, None] + jnp.arange(k))
     e = env[:, None]
-    out = {name: buf[name][rows, e] for name in ("s", "s1", "a", "a_prev", "xi", "cut")}
+    fkeys = ("s", "s1", "a", "a_prev", "xi", "cut") + (("f",) if include_f else ())
+    out = {name: buf[name][rows, e] for name in fkeys}
     d = out["cut"].astype(jnp.float32)
     out["mask"] = jnp.cumprod(jnp.concatenate((jnp.ones((B, 1)), 1 - d[:, :-1]), -1), -1)
     return out
+
+
+def before_height_deficit(buf, motion, key, age, world, horizon, lead, share: float = 0.0):
+    """Look for a 6 cm height deficit in ordinary replay slots (share>0 or default 1/32).
+
+    Draw up to 128 candidates per slot. If none qualifies, keep the ordinary start.
+    Rewinding stays inside both the episode and the part of it still in the buffer.
+    """
+    slots = max(1, min(age.shape[0], round(share * age.shape[0]))) if share > 0.0 else age.shape[0] // 32
+    if slots == 0:
+        return age, world
+
+    kt, ke = jax.random.split(key)
+    t = _uniform_int(kt, buf["size"], slots * 128).reshape(slots, 128)
+    e = jax.random.randint(ke, t.shape, 0, buf["s"].shape[1])
+    row = _row(buf, t)
+    f = buf["f"][row, e]
+    ok = (t >= lead) & (buf["ep_step"][row, e] >= max(48, lead))
+    ok &= f - lead + horizon <= motion.clip_end[motion.clip_id[f]]
+    ok &= motion.root_p[f, 2] - buf["s"][row, e, 2] > 0.06
+    pick = jnp.arange(slots), jnp.argmax(ok, axis=1)
+    found = ok[pick]
+
+    def replace(x, candidate):
+        return jnp.concatenate((jnp.where(found, candidate, x[:slots]), x[slots:]))
+
+    return replace(age, t[pick] - lead), replace(world, e[pick])
 
 
 def sample_starts(buf, key, B: int, hist: int):

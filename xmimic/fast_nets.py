@@ -13,6 +13,7 @@ from functools import partial
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from . import ffi_kernels as ffk
 from . import nets
@@ -42,6 +43,17 @@ sg = jax.lax.stop_gradient
 #              then emits each 32-operand stack together with its reduction as ONE input fusion, which copies 2 to 3
 #              times faster on Hopper than its plain concatenate kernel. (exact: the stacks and every training number
 #              are bitwise the same, the program has one more output.)
+#   bodywarp   the body features of --wm_body and their gradient with one warp per robot (native/body.cuh) instead of one program per group of points: a
+#              tenth of the text, one loop over the skeleton for all joints. (fp32: another order of the same sums.)
+#   chain   policy update: the whole imagined rollout and its gradient in xmimic/chain.py, everything between two matrix products in one own kernel
+#           (native/chain.cuh, native/chain_step.cuh). Brings bodywarp with it. (fp32 and bf16: the same math in another order of rounding.)
+#           With --pi_body also the body coordinates of the robots that act in the simulator (algorithm.py, real_pass.py) come from the kernel.
+#   place   with chain: the inputs and cotangents of the policy's layers go straight into the arrays of all steps that the weight gradients read, instead of
+#           being copied there after the rollout. (XLA picks other kernels for some products: bf16 rounding.)
+#   native  with chain: the whole imagined rollout is one call for XLA, its gradient another (native/rollout.cpp). The same kernels and products, and the arrays
+#           of all steps are written where the weight gradients read them. (The numbers of chain.)
+#   once    goals and the gradient of the imagined states: what XLA would compute again for every number of a result is computed once. (Same numbers up to rounding.)
+#   window   world-model fit: the windows by the same kernels (chain.window). (fp32 and bf16: another order of rounding.)
 OPTS = frozenset(x for x in os.environ.get("XMIMIC_FAST_OPTS", "").split(",") if x and x != "none")
 
 
@@ -298,6 +310,25 @@ dec_to_wm.defvjp(_d2w_fwd, _d2w_bwd)
 
 
 @jax.custom_vjp
+def dec_to_wm_body(a, ft, a_m, a_inv, xi_norm, bf_out):
+    """Fused xw_bf16 = bf16(concat(ft, (a - a_m) * a_inv, xi_norm, bf_out)) for imagined steps with --wm_body."""
+    return ffk.dec_to_wm_body_fwd(a, ft, sg(a_m), sg(a_inv), sg(xi_norm), bf_out)
+
+
+def _d2wb_fwd(a, ft, a_m, a_inv, xi_norm, bf_out):
+    return ffk.dec_to_wm_body_fwd(a, ft, a_m, a_inv, xi_norm, bf_out), (a_m, a_inv, xi_norm, ft.shape[1], bf_out.shape[1])
+
+
+def _d2wb_bwd(res, dxw):
+    a_m, a_inv, xi_norm, nf, nb = res
+    da, dft, dbf = ffk.dec_to_wm_body_bwd(dxw.astype(BF16), a_inv, nf, nb)
+    return da, dft, jnp.zeros_like(a_m), jnp.zeros_like(a_inv), jnp.zeros_like(xi_norm), dbf
+
+
+dec_to_wm_body.defvjp(_d2wb_fwd, _d2wb_bwd)
+
+
+@jax.custom_vjp
 def hn_shift(hn, o1n):
     """Fused bf16 history shift concat(hn[:, D:], bf16(o1n)) -> bf16."""
     return ffk.hn_shift_fwd(hn, o1n)
@@ -314,7 +345,7 @@ def _hns_bwd(d, g):
 hn_shift.defvjp(_hns_fwd, _hns_bwd)
 
 
-def mlp_apply(layers, x, act, *, defer=False, taps=None, out_dtype=F32, frozen=False):
+def mlp_apply(layers, x, act, *, defer=False, taps=None, out_dtype=F32, frozen=False, res=False, no_act=False):
     """nets.mlp_apply with bf16 GEMM outputs and the LayerNorm above. Returns (output, [bf16 input of every layer]) for
     deferred weight gradients."""
     h, ins = x, []
@@ -340,29 +371,41 @@ def mlp_apply(layers, x, act, *, defer=False, taps=None, out_dtype=F32, frozen=F
             h = rms_silu_bf16(jnp.dot(xb, sg(layer["w"]).astype(BF16), preferred_element_type=BF16), sg(layer["b"]), sg(layer["rms_g"]))
             ins.append(xb)
             continue
-        if (defer and taps is not None and act is jax.nn.elu and "ln_g" not in layer and "rms_g" not in layer and "dyt_a" not in layer
+        if (not res and defer and taps is not None and act is jax.nn.elu and "ln_g" not in layer and "rms_g" not in layer and "dyt_a" not in layer
                 and i < len(layers) - 1 and h.ndim == 2 and BF16 == jnp.bfloat16
                 and ("ffielu" in OPTS or os.environ.get("XMIMIC_FFI_ELU", "0") == "1")
-                and ffk.can_bias_elu(layer["w"].shape[-1])):
+                and "g" not in layer and ffk.can_bias_elu(layer["w"].shape[-1])):
             xb = h.astype(BF16)
             u = jnp.dot(xb, sg(layer["w"]).astype(BF16), preferred_element_type=BF16)
             h = bias_elu_tap_bf16(u, sg(layer["b"]), taps[i])
             ins.append(xb)
             continue
+        prev = h
         h, xb = dense(h, layer, defer=defer, tap=None if taps is None else taps[i])
         ins.append(xb)
         if i == len(layers) - 1:
             return h.astype(out_dtype), ins
         if "ln_g" in layer:
             h = layer_norm(h, layer["ln_g"], layer["ln_b"])
-        elif "rms_g" in layer:  # TRACK NN
+        elif "rms_g" in layer:
             h = nets.rms_norm(h, layer["rms_g"])
         elif "dyt_a" in layer:
             h = nets.dyt(h, layer["dyt_a"], layer["dyt_g"], layer["dyt_b"])
+        elif no_act:
+            pass
         elif act is jax.nn.elu and (os.environ.get("XMIMIC_ELU_BF16", "0") == "1" or "elubf16" in OPTS):
             h = elu_bf16(h)
+            if res and i:
+                h = h + nets.fold(prev, h.shape[-1]).astype(h.dtype)
+            if "g" in layer:
+                h = (h.astype(F32) * nets.gate(x, layer["g"])).astype(BF16)
             continue
-        h = act(h)
+        if not no_act:
+            h = act(h)
+        if res and i:
+            h = h + nets.fold(prev, h.shape[-1]).astype(h.dtype)
+        if "g" in layer:  # --pi_gate: its gradient is autodiff's, step by step
+            h = h * nets.gate(x, layer["g"])
 
 
 # ---------------------------------------------------------------- rotations without 4-element reductions, argmax or gathers
@@ -414,6 +457,15 @@ def pack_state(S):
     """S = (p, R, v, w, q, qd) as one (..., 18 + 2 J) array: p, R row-major, v, w, q, qd."""
     p, R, v, w, q, qd = S
     return jnp.concatenate((p, R.reshape(R.shape[:-2] + (9,)), v, w, q, qd), -1)
+
+
+@jax.custom_vjp
+def columns(x):
+    """The columns of x, with one stack as their gradient. Autodiff adds up as many zero-padded arrays, and XLA's kernel does so for every number (switch once)."""
+    return [x[..., i] for i in range(x.shape[-1])]
+
+
+columns.defvjp(lambda x: (columns(x), None), lambda _, g: (jnp.stack(jax.lax.optimization_barrier(g), -1),))
 
 
 def unpack_state(X):
@@ -558,7 +610,218 @@ def newton_schulz_sym(G, steps: int = 5, eps: float = 1e-7, polar: int = 0):
     return jnp.concatenate((jnp.concatenate((oa, ob), -1), jnp.concatenate((ob, oa), -1)), -2)
 
 
-def optim_step(params, grads, state, mask, lr, betas=(0.9, 0.999), eps: float = 1e-8, momentum: float = 0.95, ok=None, unit: int = 0, ns_steps: int = 5, ns_polar: int = 0, normuon: bool = False, sym_block: bool = False, wd: float = 0.0):
+EXACT5_COEFFS = (1.875, -1.25, 0.375)
+
+
+def _mirror_rows(mirror, align=32):
+    p, s = mirror
+    rows = np.arange(len(p))
+    assert np.array_equal(p[p], rows) and np.array_equal(s[p], s) and np.all(np.abs(s) == 1)
+    pairs = np.flatnonzero(rows < p)
+    even = np.flatnonzero((rows == p) & (s == 1))
+    odd = np.flatnonzero((rows == p) & (s == -1))
+    width = len(pairs) + max(len(even), len(odd))
+    return pairs, even, odd, ((width + align - 1) // align) * align
+
+
+def parity_identity(mirror):
+    width = _mirror_rows(mirror)[-1]
+    return jnp.broadcast_to(jnp.eye(width, dtype=F32), (2, width, width))
+
+
+def parity_inverse(A, damp, mirror):
+    """Factor the two diagonal blocks in exactly the row order of _mirror_blocks."""
+    p, s = mirror
+    pairs, even, odd, width = _mirror_rows(mirror)
+
+    def rows(x, sign, fixed):
+        y = (x[pairs] + jnp.asarray(sign * s[pairs], F32)[:, None] * x[p[pairs]]) * F32(2**-0.5)
+        z = jnp.concatenate((y, x[fixed]))
+        return jnp.pad(z, ((0, width - z.shape[0]), (0, 0)))
+
+    # Rotate the FP32 Gram. Quantizing activation differences would lose small modes.
+    gram = jnp.stack([rows(rows(A, sign, fixed).T, sign, fixed)
+                      for sign, fixed in ((1, even), (-1, odd))])
+    I = parity_identity(mirror)
+    ridge = damp * jnp.trace(A) / A.shape[0] + F32(1e-8)
+    return _tri(jnp.linalg.cholesky(gram + ridge * I), I)
+
+
+def _mirror_blocks(g, maps, align=32):
+    """Split a mirror-tied input matrix into even and odd blocks.
+
+    Each two-cycle contributes a row to each block. A fixed coordinate
+    contributes to just the block with its sign. The hidden output swaps halves.
+    """
+    (p, s), (out, signs) = maps
+    n, m = g.shape
+    rows = np.arange(n)
+    assert m % 2 == 0 and np.array_equal(out, (np.arange(m) + m // 2) % m) and np.all(signs == 1)
+    pairs, even, odd, width = _mirror_rows((p, s), align)
+    first = jnp.asarray(pairs)
+    left, right = jnp.split(g[first], 2, axis=-1)
+
+    def pack(pair, fixed):
+        single = g[fixed, :m // 2] * jnp.sqrt(F32(2))
+        block = jnp.concatenate((pair, single))
+        return jnp.pad(block, ((0, width - block.shape[0]), (0, 0)))
+
+    blocks = jnp.stack((pack(left + right, even), pack(left - right, odd)))
+    # Restore the first half of each row. Its signed mirror gives the other half.
+    where = np.zeros(n, np.int32)
+    where[pairs] = where[p[pairs]] = np.arange(len(pairs))
+    where[even] = len(pairs) + np.arange(len(even))
+    where[odd] = len(pairs) + np.arange(len(odd))
+    u = np.where(rows == p, (s == 1) * np.sqrt(.5), .5 * np.where(rows < p, 1, s))
+    v = np.where(rows == p, (s == -1) * np.sqrt(.5), .5 * np.where(rows < p, 1, -s))
+
+    def restore(blocks):
+        a, b = blocks.astype(F32)
+        h = a[where] * jnp.asarray(u, F32)[:, None] + b[where] * jnp.asarray(v, F32)[:, None]
+        return jnp.concatenate((h, h[p] * jnp.asarray(s, F32)[:, None]), -1)
+
+    return blocks, restore
+
+
+def newton_schulz_in_polar(G, extra_ns: int = 1, eps: float = 1e-7, maps=None, factors=None):
+    """Five Polar Express steps, extra NS steps and two exact quintics on the policy inputs."""
+    if maps is None:
+        assert factors is None
+        X = G.astype(BF16)
+    else:
+        assert len(G) == 1
+        X, restore = _mirror_blocks(G[0].astype(F32), maps)
+        if factors is not None:
+            X = jnp.matmul(factors, X)
+    tall = X.shape[-2] > X.shape[-1]
+    if tall:
+        X = jnp.swapaxes(X, -1, -2)
+    # Both blocks belong to one matrix. The scalar norm must be shared.
+    axes = (-3, -2, -1) if maps is not None else (-2, -1)
+    nrm = jnp.sqrt(jnp.sum(jnp.square(X.astype(F32)), axis=axes, keepdims=True))
+    denom = jnp.maximum(nrm, eps) * 1.02
+    if maps is None:
+        precision = BF16
+        X = X / denom.astype(BF16)
+        bmm = partial(jnp.einsum, preferred_element_type=F32)
+    else:
+        # Normalize before converting. Small momenta can underflow in FP16.
+        precision = jnp.float16
+        X = (X / denom).astype(precision)
+        bmm = partial(jnp.einsum, preferred_element_type=F32, precision=jax.lax.Precision.HIGHEST)
+    coeffs = tuple(POLAR_COEFFS[:5]) + (NS_COEFFS,) * int(extra_ns) + (EXACT5_COEFFS,) * 2
+    for idx_s, (a, b, c) in enumerate(coeffs):
+        if idx_s < 4:
+            a, b, c = a / 1.01, b / (1.01**3), c / (1.01**5)
+        A = bmm("nij,nkj->nik", X, X).astype(precision)
+        B = (b * A.astype(F32) + c * bmm("nij,njk->nik", A, A)).astype(precision)
+        X = (a * X.astype(F32) + bmm("nij,njk->nik", B, X)).astype(precision)
+    X = jnp.swapaxes(X, -1, -2) if tall else X
+    if factors is not None:
+        # Keep one norm across both parities, including after the transpose map.
+        size = lambda x: jnp.sqrt(jnp.sum(jnp.square(x)) + 1e-30)  # noqa: E731
+        U = X.astype(F32)
+        back = jnp.matmul(jnp.swapaxes(factors, -1, -2), U)
+        X = back * (size(U) / size(back))
+    return restore(X)[None] if maps is not None else X
+
+
+def _normuon(upd):
+    """NorMuon: equalize per-output-neuron RMS while preserving matrix Frobenius norm."""
+    rms_col = jnp.sqrt(jnp.mean(upd * upd, axis=0, keepdims=True) + 1e-12)
+    rms_all = jnp.sqrt(jnp.mean(upd * upd) + 1e-12)
+    return upd * (rms_all / rms_col)
+
+
+def newton_schulz_sym(G, steps: int = 5, eps: float = 1e-7, polar: int = 0):
+    """Exact block-diagonal Newton-Schulz for half-swap mirror-tied matrices [[A, B], [B, A]] (75% fewer FLOPs)."""
+    n, M, N = G.shape
+    a, b = jnp.split(G[:, : M // 2].astype(F32), 2, axis=-1)
+    uv = jnp.stack((a + b, a - b), axis=1).astype(BF16)  # (n, 2, M/2, N/2)
+    tall = uv.shape[-2] > uv.shape[-1]
+    if tall:
+        uv = jnp.swapaxes(uv, -1, -2)
+    nrm = jnp.sqrt(jnp.sum(jnp.square(uv.astype(F32)), axis=(-3, -2, -1), keepdims=True))
+    denom = jnp.maximum(nrm, eps) * (1.02 if polar else 1.0)
+    X = (uv / denom.astype(BF16)).reshape(n * 2, uv.shape[-2], uv.shape[-1])
+    bmm = partial(jnp.einsum, preferred_element_type=F32)
+    coeffs = _ns_coeffs(steps, polar)
+    for idx_s, (ca, cb, cc) in enumerate(coeffs):
+        if polar and idx_s < len(coeffs) - 1:
+            ca, cb, cc = ca / 1.01, cb / (1.01**3), cc / (1.01**5)
+        A = bmm("nij,nkj->nik", X, X).astype(BF16)
+        B = (cb * A.astype(F32) + cc * bmm("nij,njk->nik", A, A)).astype(BF16)
+        X = (ca * X.astype(F32) + bmm("nij,njk->nik", B, X)).astype(BF16)
+    X = (jnp.swapaxes(X, -1, -2) if tall else X).reshape(n, 2, M // 2, N // 2).astype(F32)
+    u, v = X[:, 0], X[:, 1]
+    oa, ob = 0.5 * (u + v), 0.5 * (u - v)
+    return jnp.concatenate((jnp.concatenate((oa, ob), -1), jnp.concatenate((ob, oa), -1)), -2)
+
+
+def _temporal(x, frames, prefix, *, inverse=False):
+    """Mean plus orthonormal cosine contrasts on the time axis of a policy input.
+
+    The first coefficient is the average, so a gradient repeated over all frames
+    gives the original Adam update. Subtract frame zero before taking contrasts
+    to prevent cancellation noise from becoming an Adam step. Preserve latent rows.
+    """
+    if frames == 1:
+        return x
+    windows = x[prefix:].reshape(frames, -1)
+    k = np.arange(1, frames)[:, None]
+    basis = np.sqrt(2.0 / frames) * np.cos((np.pi / frames) * k * (np.arange(frames) + .5))
+    q = jnp.asarray(basis, x.dtype)
+    if inverse:
+        result = windows[:1] + jnp.dot(q.T, windows[1:], precision="highest")
+    else:
+        result = jnp.concatenate((windows.mean(0, keepdims=True), jnp.dot(q, windows - windows[:1], precision="highest")))
+    return jnp.concatenate((x[:prefix], result.reshape(x[prefix:].shape)))
+
+
+def _history_contrast(x, frames, prefix):
+    """Double the deviations from the time average, leaving the latent and direct goals alone.
+
+    This symmetric map P amounts to optimizing the decoder input in coordinates
+    W = P V. Apply P to the gradient before Muon and to its update afterwards.
+    The stored weights and the policy used at inference stay in W coordinates.
+    """
+    window = x[prefix:].reshape(frames, -1)
+    mean = window.mean(0, keepdims=True)
+    adjusted = window + (window - mean)
+    return jnp.concatenate((x[:prefix], adjusted.reshape(x[prefix:].shape)))
+
+
+def _tri(C, B, trans=0):
+    return jax.scipy.linalg.solve_triangular(C, B.astype(F32), lower=True, trans=trans)
+
+
+def second_moments(layers_in, widths=None, stride=4):
+    """[x^T x / rows] of every layer's inputs (steps, rows, width), from every ``stride``-th rollout."""
+    out = []
+    for i, x in enumerate(layers_in):
+        w = int(widths[i]) if widths is not None else x.shape[-1]
+        x = x[:, ::stride, :w].reshape(-1, w).astype(BF16)
+        out.append(jax.lax.dot_general(x, x, (((0,), (0,)), ((), ())), preferred_element_type=F32) / x.shape[0])
+    return out
+
+
+def white_inverse(A, damp, tied, sym_sqrt=False):
+    """W with W^T W = (A + damp * mean eig)^-1. tied: block-Cholesky preserving [[P,Q],[Q,P]]. sym_sqrt: symmetric eigh^-1/2 so P W P^T = W."""
+    n = A.shape[0]
+    A = 0.5 * (A + A.T) + (damp * jnp.trace(A) / n + 1e-8) * jnp.eye(n, dtype=F32)
+    inv = lambda S: _tri(jnp.linalg.cholesky(S), jnp.eye(S.shape[0], dtype=F32))  # noqa: E731
+    if tied:
+        P, Q = A[: n // 2, : n // 2], A[: n // 2, n // 2 :]
+        u, v = inv(P + Q), inv(P - Q)
+        a, b = 0.5 * (u + v), 0.5 * (u - v)
+        return jnp.concatenate((jnp.concatenate((a, b), 1), jnp.concatenate((b, a), 1)), 0)
+    if sym_sqrt:
+        vals, vecs = jnp.linalg.eigh(A)
+        return jnp.matmul(vecs * jax.lax.rsqrt(jnp.maximum(vals, jnp.float32(1e-8))), vecs.T, precision=jax.lax.Precision.HIGHEST)
+    return inv(A)
+
+
+def optim_step(params, grads, state, mask, lr, betas=(0.9, 0.999), eps: float = 1e-8, momentum: float = 0.95, ok=None, unit: int = 0, ns_steps: int = 5, ns_polar: int = 0, normuon: bool = False, sym_block: bool = False, wd: float = 0.0, temporal=None, history=None, chol=None, in_polar: int = 0, pi_maps=None):
     """optim.step with the Muon matrices of equal shape orthogonalized together (bf16: a batched GEMM may accumulate in
     another order, and the bf16 Newton-Schulz iteration turns that into 1-ulp bf16 differences of the update)."""
     b1, b2 = betas
@@ -568,28 +831,74 @@ def optim_step(params, grads, state, mask, lr, betas=(0.9, 0.999), eps: float = 
     flat_g = tdef.flatten_up_to(grads)
     flat_s = tdef.flatten_up_to(state["leaves"])
     flat_m = tdef.flatten_up_to(mask)
+    flat_sb = tdef.flatten_up_to(sym_block) if isinstance(sym_block, (dict, list, tuple)) else [bool(sym_block)] * len(flat_p)
     new_p, new_s = [None] * len(flat_p), [None] * len(flat_p)
+    if temporal is not None:
+        goals, history, latent = temporal
+        axes = jax.tree.map(lambda _: None, params)
+        axes["enc"][0]["w"] = (goals, 0)
+        axes["dec"][0]["w"] = (history, latent)
+        axes = tdef.flatten_up_to(axes)
+    history_idx = None
+    if history is not None:
+        # Locate this leaf by its key in the parameter tree. Other matrices
+        # can happen to have the same shape.
+        marks = jax.tree.map(lambda _: False, params)
+        marks["dec"][0]["w"] = True
+        history_idx = tdef.flatten_up_to(marks).index(True)
+        if not flat_m[history_idx]:
+            raise ValueError("The decoder input matrix must use Muon")
+        flat_g[history_idx] = _history_contrast(flat_g[history_idx], *history)
+    flat_c = tdef.flatten_up_to(chol) if chol is not None else None
+    if in_polar > 0 and isinstance(params, dict) and "enc" in params and "dec" in params:
+        in_marks = jax.tree.map(lambda _: False, params)
+        in_marks["enc"][0]["w"] = "enc" if pi_maps is not None else True
+        in_marks["dec"][0]["w"] = "dec" if pi_maps is not None else True
+        flat_in = tdef.flatten_up_to(in_marks)
+    else:
+        flat_in = [False] * len(flat_p)
     groups = {}
-    for i, (p, g, s, m) in enumerate(zip(flat_p, flat_g, flat_s, flat_m)):
+    for i, (p, g, s, m, sb, is_in) in enumerate(zip(flat_p, flat_g, flat_s, flat_m, flat_sb, flat_in)):
         if m:
-            groups.setdefault(p.shape, []).append(i)
+            groups.setdefault((p.shape, bool(sb), is_in), []).append(i)
             continue
+        axis = axes[i] if temporal is not None else None
+        if axis:
+            g = _temporal(g, *axis)
         mm_ = b1 * s["m"] + (1 - b1) * g
         vv = b2 * s["v"] + (1 - b2) * g * g
         p_dec = p * (1.0 - lr * wd) if (wd > 0.0 and p.ndim == 2) else p
-        new_p[i] = p_dec - (lr / bc1) * mm_ / (jnp.sqrt(vv) / jnp.sqrt(bc2) + eps)
+        step = (lr / bc1) * mm_ / (jnp.sqrt(vv) / jnp.sqrt(bc2) + eps)
+        new_p[i] = p_dec - (_temporal(step, *axis, inverse=True) if axis else step)
         new_s[i] = {"m": mm_, "v": vv}
-    for shape, idx in groups.items():
+    for (shape, use_sb, use_in_polar), idx in groups.items():
         bufs = [momentum * flat_s[i]["buf"] + (1 - momentum) * flat_g[i] for i in idx]
         nest = jnp.stack([flat_g[i] + momentum * (bf - flat_g[i]) for i, bf in zip(idx, bufs)])
-        ns_fn = newton_schulz_sym if (sym_block and shape[0] % 2 == 0 and shape[1] % 2 == 0 and max(shape) >= 512) else newton_schulz_batched
-        upd = ns_fn(nest, steps=ns_steps, polar=ns_polar).astype(F32)
+        if use_in_polar and in_polar > 0:
+            maps = pi_maps[use_in_polar][:2] if pi_maps is not None else None
+            factors = [flat_c[i] for i in idx] if chol is not None else None
+            if factors is not None and len(idx) == 1 and factors[0] is not None and factors[0].ndim == 3:
+                upd = newton_schulz_in_polar(nest, extra_ns=in_polar, maps=maps, factors=factors[0]).astype(F32)
+            else:
+                upd = newton_schulz_in_polar(nest, extra_ns=in_polar, maps=maps).astype(F32)
+        else:
+            if chol is not None:  # --pi_white: G -> W G before the orthogonalization, W^T after it, W^T W = inverse of (second moment of the layer's inputs + damping)
+                cs = [flat_c[i] for i in idx]
+                nest = jnp.stack([C @ G if C is not None else G for C, G in zip(cs, nest)])
+            ns_fn = newton_schulz_sym if (use_sb and shape[0] % 2 == 0 and shape[1] % 2 == 0 and max(shape) >= 512) else newton_schulz_batched
+            upd = ns_fn(nest, steps=ns_steps, polar=ns_polar).astype(F32)
+            if chol is not None:
+                size = lambda x: jnp.sqrt(jnp.sum(jnp.square(x)) + 1e-30)  # noqa: E731
+                back = [C.T @ U if C is not None else U for C, U in zip(cs, upd)]
+                upd = jnp.stack([B * (size(U) / size(B)) for B, U in zip(back, upd)])
         ratio = 0.2 * max(shape[0], shape[1]) ** 0.5
         for k, i in enumerate(idx):
             uk = _normuon(upd[k]) if normuon else upd[k]
+            if i == history_idx:
+                uk = _history_contrast(uk, *history)
             p_dec = flat_p[i] * (1.0 - lr * wd) if wd > 0.0 else flat_p[i]
             new_p[i] = p_dec - lr * ratio * uk
-            if unit:  # TRACK NN: back to the start norm of torch's default init, sqrt(out / 3)
+            if unit:  # back to the start norm of torch's default init, sqrt(out / 3)
                 new_p[i] = new_p[i] * ((shape[1] / 3.0) ** 0.5 / jnp.linalg.norm(new_p[i]))
             new_s[i] = {"buf": bufs[k]}
     new_p = tdef.unflatten(new_p)

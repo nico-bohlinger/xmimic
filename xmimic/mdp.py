@@ -20,6 +20,7 @@ BODY_POS_STD, BODY_ORI_STD, BODY_LINVEL_STD, BODY_ANGVEL_STD = 0.3, 0.4, 1.0, 3.
 ROOT_POS_STD, ROOT_ORI_STD = 0.3, 0.4
 W_ACTION_RATE, W_JOINT_LIMIT, SOFT_LIMIT_FACTOR = -0.1, -2.0, 0.9
 TERM_HEIGHT, TERM_TILT = 0.25, 0.8
+PENALTY_HEIGHT, PENALTY_TILT = 0.08, 0.10  # from here on the penalty near these limits grows (--term_pen)
 # SuperMimic Table A.1 uniform observation-noise half-widths: q, qd, angular velocity, gravity, previous action, ref orientation
 NOISE = (0.01, 0.5, 0.2, 0.05, 0.0, 0.05)
 
@@ -44,6 +45,12 @@ def flatten_state(S):
 def unflatten_state(x):
     J = (x.shape[-1] - 13) // 2
     return x[..., 0:3], quat_to_mat(x[..., 3:7]), x[..., 7:10], x[..., 10:13], x[..., 13 : 13 + J], x[..., 13 + J :]
+
+
+def drifted(motion, x, f):
+    """Packed states ``x`` that are further from the reference at frame ``f`` than where the penalty near the fall limits begins."""
+    rp, rR = motion.ref_root(f) if getattr(motion, "is_compact", False) else (motion.root_p[f], motion.root_R[f])
+    return (jnp.abs(rp[..., 2] - x[..., 2]) > PENALTY_HEIGHT) | (jnp.abs(rR[..., 2, 2] - quat_to_mat(x[..., 3:7])[..., 2, 2]) > PENALTY_TILT)
 
 
 def st_sigmoid(x, temp_f: float, temp_b: float):
@@ -99,37 +106,51 @@ class MDP:
         p, R, v, w, q, qd = S
         Rt = tr3(R)
         dq0 = xi[..., 1 : 1 + self.J]
-        rel = self.rel_ori(R, motion.root_R[f])
+        rR = motion.ref_root_R(f) if getattr(motion, "is_compact", False) else motion.root_R[f]
+        rel = self.rel_ori(R, rR)
         return jnp.concatenate((q - self.default_q - dq0, qd, mv3(Rt, w), -R[..., 2, :], a_prev, rel), -1)
 
     def add_noise(self, key, o):
         return o + (2 * jax.random.uniform(key, o.shape) - 1) * self.obs_noise
 
     def _anchored_ref(self, motion, p, R, f):
-        rp, rR = motion.root_p[f], motion.root_R[f]
+        if getattr(motion, "is_compact", False):
+            rp, rR = motion.ref_root(f)
+            rbp, _, _, _ = motion.reference_bodies(f, self.kin)
+        else:
+            rp, rR = motion.root_p[f], motion.root_R[f]
+            rbp = motion.body_p[f]
         dR = yaw_mat(mm3(R, tr3(rR)))
         anchor = jnp.concatenate((p[..., :2], rp[..., 2:3]), -1)
-        ref_bp = anchor[..., None, :] + mv3(dR[..., None, :, :], motion.body_p[f] - rp[..., None, :])
+        ref_bp = anchor[..., None, :] + mv3(dR[..., None, :, :], rbp - rp[..., None, :])
         return rp, rR, dR, ref_bp
 
     def reward(self, motion, S, f, a, a_prev, w_contact: float = 0.0, terms: bool = False):
         """Per-step reward (times dt) of S against reference frame f; w_contact > 0 adds InstantTrack's contact term."""
         p, R, v, w, q, qd = S
         bp, bR, bv, bw = self.kin.forward(p, R, v, w, q, qd)
-        rp, rR, dR, ref_bp = self._anchored_ref(motion, p, R, f)
-        ref_bR = mm3(dR[..., None, :, :], motion.body_R[f])
+        if getattr(motion, "is_compact", False):
+            rp, rR = motion.ref_root(f)
+            rbp, rbR, rbv, rbw = motion.reference_bodies(f, self.kin)
+            dR = yaw_mat(mm3(R, tr3(rR)))
+            anchor = jnp.concatenate((p[..., :2], rp[..., 2:3]), -1)
+            ref_bp = anchor[..., None, :] + mv3(dR[..., None, :, :], rbp - rp[..., None, :])
+        else:
+            rp, rR, dR, ref_bp = self._anchored_ref(motion, p, R, f)
+            rbR, rbv, rbw = motion.body_R[f], motion.body_v[f], motion.body_w[f]
+        ref_bR = mm3(dR[..., None, :, :], rbR)
         e_pos = ((ref_bp - bp) ** 2).sum(-1).mean(-1)
         e_ori = rot_angle_sq(ref_bR, bR).mean(-1)
         if self.obs_mode == "tilt":
-            ref_bv = mv3(dR[..., None, :, :], motion.body_v[f])
-            ref_bw = mv3(dR[..., None, :, :], motion.body_w[f])
+            ref_bv = mv3(dR[..., None, :, :], rbv)
+            ref_bw = mv3(dR[..., None, :, :], rbw)
             e_lv = ((ref_bv - bv) ** 2).sum(-1).mean(-1)
             e_av = ((ref_bw - bw) ** 2).sum(-1).mean(-1)
             e_rp = (rp[..., 2] - p[..., 2]) ** 2
             e_ro = rot_angle_sq(mm3(dR, rR), R)
         else:
-            e_lv = ((motion.body_v[f] - bv) ** 2).sum(-1).mean(-1)
-            e_av = ((motion.body_w[f] - bw) ** 2).sum(-1).mean(-1)
+            e_lv = ((rbv - bv) ** 2).sum(-1).mean(-1)
+            e_av = ((rbw - bw) ** 2).sum(-1).mean(-1)
             e_rp = ((rp - p) ** 2).sum(-1)
             e_ro = rot_angle_sq(rR, R)
         r_track = (jnp.exp(-e_pos / BODY_POS_STD**2) + jnp.exp(-e_ori / BODY_ORI_STD**2) + jnp.exp(-e_lv / BODY_LINVEL_STD**2)
@@ -140,7 +161,7 @@ class MDP:
         if w_contact > 0:
             fz = bp[..., self.feet, 2]
             c_sim = jax.nn.sigmoid((CONTACT_Z - fz) / 0.005)
-            c_ref = motion.ref_contact[f]
+            c_ref = jax.nn.sigmoid((CONTACT_Z - rbp[..., self.feet, 2]) / 0.005) if getattr(motion, "is_compact", False) else motion.ref_contact[f]
             slip = (bv[..., self.feet, :2] ** 2).sum(-1)
             r_contact = (1 - (c_sim - c_ref) ** 2) + c_ref * jnp.exp(-slip / 0.3**2)
             r = r + w_contact * r_contact.mean(-1) * CONTROL_DT
@@ -149,7 +170,7 @@ class MDP:
         return r
 
     def reward_soa(self, motion, S, f, a, a_prev):
-        """TRACK PHYSICS generation 14 (XMIMIC_KIN_SOA=1): reward() with w_contact 0 on one array per component and world.
+        """XMIMIC_KIN_SOA=1: reward() with w_contact 0 on one array per component and world.
         The same terms in the same order (sums over 3 components left to right, means as a sum divided by the count)."""
         p, R, v, w, q, qd = S
         pc, vc, wc = [p[..., k] for k in range(3)], [v[..., k] for k in range(3)], [w[..., k] for k in range(3)]
@@ -201,24 +222,36 @@ class MDP:
     def termination(self, motion, S, f, rot=0.0):
         """Root height or tilt too far from the reference."""
         p, R = S[0], S[1]
-        e_z = jnp.abs(motion.root_p[f][..., 2] - p[..., 2])
-        e_tilt = jnp.abs(motion.root_R[f][..., 2, 2] - R[..., 2, 2])
+        if getattr(motion, "is_compact", False):
+            rp, rR = motion.ref_root(f)
+        else:
+            rp, rR = motion.root_p[f], motion.root_R[f]
+        e_z = jnp.abs(rp[..., 2] - p[..., 2])
+        e_tilt = jnp.abs(rR[..., 2, 2] - R[..., 2, 2])
         t = (e_z > TERM_HEIGHT) | (e_tilt > TERM_TILT)
-        if not (isinstance(rot, float) and rot == 0.0):  # TRACK XSLAYOUT: training-only, the root rotation angle above rot rad
-            t = t | ((rot > 0.0) & (self.rot_cos(motion, R, f) < jnp.cos(rot)))  # rot <= 0 as a traced runtime input: the rule is off
+        if not (isinstance(rot, float) and rot == 0.0):  # training-only, the root rotation angle above rot rad
+            rc = ((rR * R).sum((-1, -2)) - 1.0) / 2.0
+            t = t | ((rot > 0.0) & (rc < jnp.cos(rot)))  # rot <= 0 as a traced runtime input: the rule is off
         return t
 
     @staticmethod
     def rot_cos(motion, R, f):
         """Cosine of the rotation angle between the robot's root and the reference root."""
-        return ((motion.root_R[f] * R).sum((-1, -2)) - 1.0) / 2.0
+        rR = motion.ref_root_R(f) if getattr(motion, "is_compact", False) else motion.root_R[f]
+        return ((rR * R).sum((-1, -2)) - 1.0) / 2.0
 
-    def soft_termination(self, motion, S, f, tz: float = 0.02, tt: float = 0.04, rot=0.0, tr: float = 0.04, st_term: bool = False, st_sharp: float = 0.25):
+    def soft_termination(self, motion, S, f, tz: float = 0.02, tt: float = 0.04, rot=0.0, tr: float = 0.04, st_term: bool = False, st_sharp: float = 0.25, ref_root=None):
         """A differentiable termination probability for imagined rollouts (sigmoids around the hard thresholds).
         When st_term=True, evaluates sharper forward sigmoid (temp_f = st_sharp * temp_b) with smooth backward slope."""
         p, R = S[0], S[1]
-        e_z = jnp.abs(motion.root_p[f][..., 2] - p[..., 2])
-        e_tilt = jnp.abs(motion.root_R[f][..., 2, 2] - R[..., 2, 2])
+        if ref_root is not None:
+            rp, rR = ref_root
+        elif getattr(motion, "is_compact", False):
+            rp, rR = motion.ref_root(f)
+        else:
+            rp, rR = motion.root_p[f], motion.root_R[f]
+        e_z = jnp.abs(rp[..., 2] - p[..., 2])
+        e_tilt = jnp.abs(rR[..., 2, 2] - R[..., 2, 2])
         if st_term:
             sz = st_sigmoid(e_z - TERM_HEIGHT, tz * st_sharp, tz)
             st = st_sigmoid(e_tilt - TERM_TILT, tt * st_sharp, tt)
@@ -226,8 +259,9 @@ class MDP:
             sz = jax.nn.sigmoid((e_z - TERM_HEIGHT) / tz)
             st = jax.nn.sigmoid((e_tilt - TERM_TILT) / tt)
         alive = (1 - sz) * (1 - st)
-        if not (isinstance(rot, float) and rot == 0.0):  # TRACK XSLAYOUT: the same extra rule as termination(rot), in cosine units
-            sr = st_sigmoid(jnp.cos(rot) - self.rot_cos(motion, R, f), tr * st_sharp, tr) if st_term else jax.nn.sigmoid((jnp.cos(rot) - self.rot_cos(motion, R, f)) / tr)
+        if not (isinstance(rot, float) and rot == 0.0):  # the same extra rule as termination(rot), in cosine units
+            rc = ((rR * R).sum((-1, -2)) - 1.0) / 2.0
+            sr = st_sigmoid(jnp.cos(rot) - rc, tr * st_sharp, tr) if st_term else jax.nn.sigmoid((jnp.cos(rot) - rc) / tr)
             alive = alive * (1 - jnp.where(rot > 0.0, sr, 0.0))
         return 1 - alive
 
@@ -242,4 +276,5 @@ class MDP:
         if self.obs_mode == "tilt":
             e_root = e_root.at[..., :2].set(0.0)
         rel = self.rel_ori(R, rR)
-        return jnp.concatenate((invariant_features(S), motion.q[f] - q, e_body, e_root, rel, xi_n), -1)
+        rq = motion.ref_q(f) if getattr(motion, "is_compact", False) else motion.q[f]
+        return jnp.concatenate((invariant_features(S), rq - q, e_body, e_root, rel, xi_n), -1)

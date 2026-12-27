@@ -1,5 +1,5 @@
 #!/bin/bash
-# TRACK NN: the repository's equality test (fast learner against the reference) for the default networks and for variants,
+# the repository's equality test (fast learner against the reference) for the default networks and for variants,
 # one after the other on the visible GPU (no memory preallocation). use (from the work copy root):
 #   bash tests/run_nn_tests.sh OUT_DIR "pi_norm=ln/pi_norm=rms1:pi_act=silu"     (arms split by /, Config fields of an arm by :)
 OUT=$1; ARMS=$2; mkdir -p $OUT; : > $OUT/tests_rc.txt; N=0

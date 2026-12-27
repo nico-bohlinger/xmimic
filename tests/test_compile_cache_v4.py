@@ -147,6 +147,49 @@ def test_aot_cache_tier1_dedup_and_ffi_invalidation(tmp_path, monkeypatch):
     assert _executable_abi(r3[0]) == _executable_abi(r3[1])
 
 
+def test_tier1_embedded_assets(tmp_path):
+    from xmimic.aot_cache import AOTCache, AOTSpec
+
+    @dataclass
+    class Cfg:
+        p_init_gap: float = 0.01
+        gap_nets_path: str = ""
+
+    def key(cfg):
+        cache = AOTCache(tmp_path / "cache", cfg=cfg, repo_root=tmp_path)
+        metadata = cache._metadata(AOTSpec("actor", None, ()), [jax.devices()[0]])
+        return cache._tier1_path(metadata)[1]
+
+    root = tmp_path / "assets" / "g1"
+    (root / "assets").mkdir(parents=True)
+    gap, custom = root / "gap_nets.npz", tmp_path / "custom.npz"
+    files = (root / "scene.xml", root / "meta.json", root / "assets" / "mesh.obj", gap)
+    for path in (*files, custom):
+        path.write_bytes(b"a")
+    for path in files:
+        before = key(Cfg())
+        path.write_bytes(b"b")
+        assert key(Cfg()) != before
+        path.write_bytes(b"a")
+        assert key(Cfg()) == before
+
+    off, override = Cfg(0), Cfg(gap_nets_path=str(custom))
+    k_off, k_custom = key(off), key(override)
+    gap.write_bytes(b"c")
+    assert key(off) == k_off and key(override) == k_custom
+    # A changed constant must reach the executable even with the same path and input shape.
+    def evaluate():
+        offset = int(custom.read_bytes())
+        cache = AOTCache(tmp_path / "cache", cfg=override, repo_root=tmp_path)
+        x = jnp.float32(0)
+        spec = AOTSpec("actor", jax.jit(lambda y: y + offset), (x,))
+        return float(cache.compile_specs([spec])[0](x))
+
+    for value in (1, 2, 2):
+        custom.write_bytes(str(value).encode())
+        assert evaluate() == value
+
+
 def test_pair_grads_unify_hlo_and_parity():
     from xmimic.aot_cache import _executable_abi, stablehlo_digest
     from xmimic.multi_gpu import make_unpack, make_unpack3, pack, pack3
@@ -241,6 +284,7 @@ if __name__ == "__main__":
         test_cross_node_jax_cache_patch,
         test_compile_all_lpt_order_and_default_workers,
         test_aot_cache_tier1_dedup_and_ffi_invalidation,
+        test_tier1_embedded_assets,
         test_pair_grads_unify_hlo_and_parity,
         test_train_py_compile_cache_safety,
     ):

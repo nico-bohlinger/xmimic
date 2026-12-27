@@ -2,25 +2,37 @@
 
     python train.py                       # one GPU
     python train.py --layout AWLP         # four GPUs (layouts: 1GPU, FP1, FP, AL, ALP, AWL, AWLP)
-    python train.py --form best1        # the fastest measured form on one GPU (best2, best3, best4: two to four GPUs, see FORMS and run_best.sh)
+    python train.py --form lafan1       # presets: lafan1, lafan4, bones1, bones4 (see FORMS and run_best.sh)
 
 Every option of xmimic/config.py is a flag (--name value); the defaults are the published H100 configuration. Checkpoints,
 train_log.csv and args.json go to --log_dir; evaluate them with python -m xmimic.evaluate <log_dir>.
 """
 
+from concurrent.futures import ThreadPoolExecutor
+import gc
 import os
 import subprocess
 import sys
 
 
 def _gpu_info():
-    """Return first visible GPU's ((major, minor), vram_mb, name) via nvidia-smi (index or UUID safe), or ((0, 0), 0, '')."""
+    """Return first visible GPU's ((major, minor), vram_mb, name) from the driver or, if that fails, nvidia-smi (index or UUID safe), or ((0, 0), 0, '')."""
+    from xmimic import early
+
+    with ThreadPoolExecutor(1) as beside:
+        asked = beside.submit(early.card_info)
+        import numpy  # noqa: F401  (JAX needs it anyway: while the driver answers. Its small types, ml_dtypes, cost 0.4 s more, and those pass beside ahead.py)
+    if info := asked.result():
+        return info
     try:
         vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0].strip()
         cmd = ["nvidia-smi", "--query-gpu=compute_cap,memory.total,name", "--format=csv,noheader,nounits"]
         if vis:
             cmd[1:1] = ["-i", vis]
-        parts = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=2, text=True).splitlines()[0].split(",", 2)
+        with ThreadPoolExecutor(1) as beside:
+            asked = beside.submit(subprocess.check_output, cmd, stderr=subprocess.DEVNULL, timeout=2, text=True)
+            import ml_dtypes  # noqa: F401
+        parts = asked.result().splitlines()[0].split(",", 2)
         maj, mn = parts[0].strip().split(".")
         nm = parts[2].strip() if len(parts) > 2 else ""
         return (int(maj), int(mn)), int(float(parts[1].strip())), nm
@@ -59,9 +71,11 @@ def xla_description():
     lib = os.path.join(os.path.dirname(os.path.abspath(__file__)), "native", "bin", "libxmdev.so")
     if not os.path.exists(lib):
         print(f"XMIMIC_XLA_DESC={name}: {lib} is missing (bash native/build_xmk.sh), the card's own description is used", flush=True)
+        os.environ["XMIMIC_XLA_DESC"] = "none"
         return
-    cache = os.environ.get("JAX_COMPILATION_CACHE_DIR", os.path.join(os.path.expanduser("~"), ".cache", "xmimic", "jax"))
-    if not cache.rstrip("/").endswith(tag):
+    # Keep explicit overrides. runtime_defaults chooses the per-GPU XDG path otherwise.
+    cache = os.environ.get("JAX_COMPILATION_CACHE_DIR")
+    if cache and not cache.rstrip("/").endswith(tag):
         os.environ["JAX_COMPILATION_CACHE_DIR"] = cache.rstrip("/") + "_" + tag
     if lib in os.environ.get("LD_PRELOAD", "") and os.environ.get("XM_CUATTR_ON") == "1":
         return
@@ -73,60 +87,114 @@ def xla_description():
 
 # Named presets (--form NAME): sets the layout, environment variables, and CLI flags for a measured configuration.
 # Any explicit CLI flag overrides the preset (whether placed before or after --form), and already-set env vars are kept.
-# best1..best4 = fastest v4 configurations on 1 to 4 GPUs (NablaEngine physics, custom FFI kernels + bf16 ELU/hn + vec8 + SoA
-# imagination, mirror-tied policy/WM/critic with HL-Gauss 32-atom rms critic + Polar-3 NorMuon, SO(3) strapdown WM, cosine LR
-# with decay fix and annealing EMA, AOT/cross-node compile cache, and multi-GPU layouts). mach1 / mach4 = machinery-only presets
-# keeping the v1 algorithm on MuJoCo Warp. sim2real1 / sim2real4 = opt-in hardware-ready presets (0% overhead on best*).
-# Multi-GPU forms require CUDA MPS (started automatically by run_best.sh).
-_RECIPE = ("--physics nabla --probe_physics nabla --nabla_hull 1 --nabla_defer 0 --enc_hidden 1024,512,256 --wm_norm rms "
-           "--wm_lr_mult 2 --critic_lr_mult 2 --pi_sym 1 --lr_decay_ret 0 --lr_decay_by 700 --lr_decay_len 200 "
-           "--src_share 0.1 --src_cap 500 --fail_lead 6 --fail_decay 0.99 --def_share 0.8 --nabla_defs SPLIT_POST_MINB=16")
-_HOLD4 = ("--utd 0.25 --soft_k 2 --max_episode_steps 125 --ep_long_share 0.25 --src_share 0 --fail_lead 1 --pi_ema 0.99 "
-          "--hard_slots 0.25 --hard_pi_p 0 --term_rot 1.5 --pi_gclip 2 --pi_gam 1.02")
-_V3 = ("--wm_sym 1 --wm_mirror 0 --wm_window 8 --wm_step_gamma 0.96 --wm_lr_mult 4.5 --wm_lr_end 0.4 "
-       "--wm_decay_at 150 --wm_decay_len 350 --wm_huber 3.0 --pi_lr_mult 6 --pi_ema 0.99 --pi_ema_warm 8 "
-       "--pi_beta1 0.85 --pi_mom 0.88 --wm_mom 0.90 --ns_steps 5 --ns_polar 1 --pi_normuon 1 --wm_normuon 1 "
-       "--warmup_steps 32 --critic_epochs 2 --critic_minibatches 3 --critic_lr_mult 4 --critic_vmax 1 --reset_keep_sq 1 "
-       "--track_dense 0.4 --td_fade_it 1200 --lr_decay_interval 50 --hard_r22 0.6 --hard_lead 35")
-_LEARN = "XMIMIC_FAST_OPTS=ffistep,stacksum,cbsplit4,goaltab,ffiwm XMIMIC_XLA_DESC=auto"
-_LEARN_V3 = ("XMIMIC_FAST_OPTS=ffistep,stacksum,cbsplit4,goaltab,ffiwm,ffiwmfit,elubf16 "
-             "XMK_FMAD=1 XMK_FASTMATH=1 XMIMIC_STEP_WM=1 XMIMIC_SKIP_PI_SORT=1 XMIMIC_IMAG_SOA=1 XMIMIC_SC_STAY=1 XMIMIC_XLA_DESC=auto")
-_LEARN_V4 = ("XMIMIC_FAST_OPTS=ffistep,stacksum,cbsplit4,goaltab,ffiwm,ffiwmfit,elubf16,hnbf16 "
-             "XMK_FMAD=1 XMK_FASTMATH=1 XMK_VEC8=2 XMIMIC_STEP_WM=1 XMIMIC_SKIP_PI_SORT=1 "
-             "XMIMIC_IMAG_SOA=1 XMIMIC_SC_STAY=1 XMIMIC_GCLIP_MODE=rms XMIMIC_UNIFY_PAIR_GRADS=1 "
-             "XMIMIC_AOT_CACHE=1 XMIMIC_CROSS_NODE_CACHE=1 XMIMIC_COMPILE_WORKERS=2 "
-             "XMIMIC_COMPILE_LPT=1 XMIMIC_LLVM_PAR=0 XMIMIC_PERSIST_AUTOTUNE=1 XMIMIC_XLA_DESC=auto")
-_V4 = ("--lr_decay_fix 1 --pi_lr_cos 1 --pi_wd 1e-4 --wm_strapdown 1 "
-       "--critic_sym 1 --critic_hlg 1 --critic_hlg_atoms 32 --critic_hlg_zero_init 1 "
-       "--critic_vclip_sym 1 --critic_norm rms --critic_hidden 512,256 --critic_muon 1 --critic_normuon 1 "
-       "--nabla_iters 30 --ns_steps 3 --pi_ema 0.92 --pi_ema_end 0.992 --pi_ema_ramp 550")
-_COLLECT = "XMIMIC_RN_FUSE=1 XMIMIC_TAIL_LEAN=1 XMIMIC_KIN_SOA=1 XMIMIC_BIN_SAMPLER=icdf"
-_LAY = "XMIMIC_DISPATCH_THREADS=1 XMIMIC_PACK_MSGS=1 XMIMIC_STATS_RIDE=1 XMIMIC_FLAT_CONSTS=1 XMIMIC_ACTOR_HOLD=3 XMIMIC_STATS_HOST=1"
-_MJW = "--probe_physics nabla --phys_call thin --phys_fuse 3 --phys_dense 0 --phys_cull 1"
+# bones1 / bones4 = BONES-SEED (129,514 motions, pass --bones_store $STORE) on 1 or 4 GPUs.
+# lafan1 / lafan4 = LAFAN1 (40 motions; omits self-collision gap penalties for BlinkMimic parity) on 1 or 4 GPUs.
+_BONES1_ENV = 'XLA_PYTHON_CLIENT_MEM_FRACTION=0.88 XMIMIC_ACTOR_SHARE_PI=1 XMIMIC_AOT_CACHE=1 XMIMIC_AOT_LOAD_WORKERS=2 XMIMIC_AOT_MESSAGE_SHAPES=1 XMIMIC_BIN_SAMPLER=icdf XMIMIC_COMPILE_LPT=1 XMIMIC_COMPILE_WORKERS=8 XMIMIC_CRITIC_ALIGN=128 XMIMIC_CROSS_NODE_CACHE=1 XMIMIC_FAST_OPTS=ffistep,cbsplit4,ffiwm,ffiwmfit,elubf16,hnbf16,chain,native,once XMIMIC_GAP_SPARSE=1 XMIMIC_GCLIP_MODE=rms XMIMIC_IMAG_SOA=1 XMIMIC_JIT_RESET=1 XMIMIC_KIN_SOA=1 XMIMIC_LEAN_COLLECT=1 XMIMIC_LEAN_SIM=1 XMIMIC_LLVM_PAR=0 XMIMIC_LOG_BG=1 XMIMIC_PERSIST_AUTOTUNE=1 XMIMIC_PREFETCH=1 XMIMIC_QUICK_START=1 XMIMIC_RN_FUSE=1 XMIMIC_SAVE_READY=1 XMIMIC_SCREEN_SYM=1 XMIMIC_SCREEN_WIDTH=16384 XMIMIC_SC_STAY=1 XMIMIC_SKIP_PI_SORT=1 XMIMIC_STEP_WM=1 XMIMIC_SYM_CHECK=cache XMIMIC_TAIL_LEAN=1 XMIMIC_XLA_DESC=auto XMK_FASTMATH=1 XMK_FMAD=1 XMK_VEC8=2'
+_BONES1_FLAGS = '--action_prior_rho 0.25 --body_every 4 --body_gap_lead 1.0 --body_gap_w 0.1 --body_margin 8 --bones_curriculum 2 --buffer_steps 300 --ckpt_every 50 --contact_reward 0.0 --cot_clip 3.0 --cot_clip_mode rms --critic_epochs 2 --critic_hidden 512,256 --critic_hlg 1 --critic_hlg_atoms 32 --critic_lr_mult 4.0 --critic_minibatches 3 --critic_muon 1 --critic_norm rms --critic_normuon 1 --critic_rollouts 1024 --critic_sym 1 --critic_vclip_sym 1 --critic_vmax 1 --dec_hidden 2048,1024,1024,512,256 --enc_hidden 1024,512,256 --ep_long_share 0.25 --eprobe_share 0.0 --fail_reset 0.0 --full_sc 1 --horizon_late 650,64,1024 --iterations 1150 --joint_torque_limit 1 --lag_starts 0.03125 --leg_gap_w 1.0 --lr_decay_by 383 --lr_decay_fix 1 --lr_decay_len 797 --lr_decay_ret 0.0 --max_episode_steps 150 --nabla_defs SPLIT_POST_MINB=16,SPLIT_NCON=32,SPLIT_NEFC=128 --nabla_hull 1 --nabla_iters 30 --nabla_max_contacts 96 --nabla_max_rows 448 --newton_contacts 1 --ns_polar 1 --ns_steps 3 --p_init_gap 0.01 --physics nabla --pi_beta1 0.85 --pi_body 3 --pi_ema 0.9868 --pi_ema_end 0.997 --pi_ema_ramp 1150 --pi_ema_warm 8.0 --pi_gam 1.02 --pi_gclip 2.0 --pi_lr_cos 1 --pi_lr_end 0.4 --pi_lr_mult 9.31 --pi_mom 0.88 --pi_muon_in 1 --pi_normuon 1 --pi_offset_share 0.25 --pi_ref_share 0.25 --pi_skip 3 --pi_sym 1 --pi_wd 0.01 --pi_white 0.2 --pi_white_every 10 --practice_deep_share 0.02 --practice_first_pose 1 --practice_moments 0:0.3,850:0.2 --practice_postures 0:0.15 --practice_real_aim 16 --practice_real_all 1 --practice_real_arms 8 --practice_real_at 850 --practice_real_body 64 --practice_real_close 64,32 --practice_real_floor_tail 120 --practice_real_from_avg 1 --practice_real_kinds 1,2,3,4,5,6,7 --practice_real_lead 75,145 --practice_real_min_steps 51 --practice_real_mirrors 1 --practice_real_part 0.9 --practice_real_steps 1000 --practice_risk 3.0 --practice_share 0.0 --practice_size 0.5 --reset_push 0.25 --reset_push_size 1.6 --skip_r22 1 --soft_height_horizon 64 --soft_tilt 1 --term_pen 2.0 --train_friction 0.3 --utd 0.303 --warmup_steps 32 --wm_batch 1024 --wm_batches 4 --wm_body h+pos+vel+near+nvel+pd --wm_decay_at 2500 --wm_decay_len 2000 --wm_ema 0.9 --wm_huber 3.0 --wm_low_share 0.3 --wm_lr_end 0.4 --wm_lr_mult 4.5 --wm_mirror 0.0 --wm_mom 0.9 --wm_muon_in 1 --wm_norm rms --wm_normuon 1 --wm_step_gamma 0.96 --wm_strapdown 1 --wm_sym 1'
+_BONES4_ENV = 'XLA_PYTHON_CLIENT_MEM_FRACTION=0.88 XMIMIC_ACTOR_HOLD=3 XMIMIC_ACTOR_SHARE_PI=1 XMIMIC_AOT_CACHE=1 XMIMIC_AOT_LOAD_WORKERS=4 XMIMIC_AOT_MESSAGE_SHAPES=1 XMIMIC_ARENA_MB=0 XMIMIC_BIN_SAMPLER=icdf XMIMIC_COMPILE_LPT=1 XMIMIC_COMPILE_WORKERS=8 XMIMIC_CRITIC_ALIGN=128 XMIMIC_CRIT_DEV=1,1 XMIMIC_CRIT_FEAT_W=1 XMIMIC_CROSS_NODE_CACHE=1 XMIMIC_DISPATCH_THREADS=1 XMIMIC_DUMP_WM=0 XMIMIC_DYNAMIC_DECAY=1 XMIMIC_FAST_OPTS=ffistep,cbsplit4,ffiwm,ffiwmfit,elubf16,hnbf16,chain,window,once XMIMIC_FLAT_CONSTS=1 XMIMIC_GAP_BF16_OUT=0 XMIMIC_GAP_SPARSE=1 XMIMIC_GCLIP_MODE=rms XMIMIC_IMAG_SOA=1 XMIMIC_JIT_RESET=1 XMIMIC_KIN_SOA=1 XMIMIC_LEAN_COLLECT=1 XMIMIC_LEAN_SIM=1 XMIMIC_LLVM_PAR=0 XMIMIC_LOG_BG=3 XMIMIC_PACK_CARRY_W=1 XMIMIC_PACK_MSGS=1 XMIMIC_PAIR=1 XMIMIC_PAIR_AHEAD=1 XMIMIC_PAIR_LWP=1 XMIMIC_PAIR_SERIAL=0 XMIMIC_PAIR_START=1 XMIMIC_PERSIST=1 XMIMIC_PERSIST_AUTOTUNE=1 XMIMIC_PREFETCH=1 XMIMIC_PTX_CACHE=1 XMIMIC_PUT_ASYNC=1 XMIMIC_QUICK_START=1 XMIMIC_RN_FUSE=1 XMIMIC_ROWS_BG=1 XMIMIC_SCREEN_DEVS=0,2,3 XMIMIC_SCREEN_RANK=default XMIMIC_SCREEN_SYM=1 XMIMIC_SCREEN_WIDTH=16384 XMIMIC_SC_STAY=1 XMIMIC_SKIP_PI_SORT=1 XMIMIC_STATS_HOST=1 XMIMIC_STATS_RIDE=1 XMIMIC_STEP_WM=1 XMIMIC_SYM_AT=grad XMIMIC_SYM_CHECK=cache XMIMIC_TAIL_LEAN=1 XMIMIC_TOUCH=1 XMIMIC_TOUCH_WM=1 XMIMIC_UNIFY_PAIR_GRADS=1 XMIMIC_XLA_DESC=none XMIMIC_XMF_OLD_WARM=0 XMK_FASTMATH=1 XMK_FMAD=1 XMK_VEC8=2 XMK_W1=0 XMK_XMF_SH=0'
+_BONES4_FLAGS = '--action_prior_rho 0.25 --body_every 4 --body_gap_lead 1.0 --body_gap_w 0.1 --body_margin 8 --bones_curriculum 2 --buffer_steps 107 --ckpt_every 1800 --contact_reward 0.0 --cot_clip 3.0 --cot_clip_mode rms --critic_epochs 2 --critic_hidden 512,256 --critic_hlg 1 --critic_hlg_atoms 32 --critic_lr_mult 4.0 --critic_minibatches 3 --critic_muon 1 --critic_norm rms --critic_normuon 1 --critic_rollouts 832 --critic_sym 1 --critic_vclip_sym 1 --critic_vmax 1 --dec_hidden 2048,2048,1024,512,256 --det_env_share 0.25 --enc_hidden 1024,512,256 --ep_long_cap 1000 --ep_long_share 0.25 --eprobe_share 0.0 --fail_reset 0.0 --full_sc 1 --horizon 40 --imag_vel_kick 0.35 --iterations 1800 --joint_torque_limit 1 --leg_gap_w 1.0 --log_every 100 --lr_decay_by 600 --lr_decay_fix 1 --lr_decay_len 1100 --lr_decay_ret 0.0 --max_episode_steps 150 --nabla_defs SPLIT_POST_MINB=16,SPLIT_NCON=32,SPLIT_NEFC=128 --nabla_hull 1 --nabla_iters 30 --nabla_max_contacts 160 --nabla_max_rows 704 --newton_contacts 1 --ns_polar 1 --ns_steps 3 --num_envs 15360 --p_init_gap 0.01 --physics nabla --pi_batch 1664 --pi_beta1 0.85 --pi_ema 0.99 --pi_ema_end 0.995 --pi_ema_ramp 1000 --pi_ema_warm 20.0 --pi_gam 1.02 --pi_gclip 2.0 --pi_in_blocks 1 --pi_in_polar 2 --pi_lag_lead 16 --pi_lr_cos 1 --pi_lr_end 0.4 --pi_lr_mult 8.0 --pi_mom 0.88 --pi_muon_in 1 --pi_normuon 1 --pi_ref_share 0.25 --pi_skip 3 --pi_spread 3 --pi_sym 1 --pi_velocity 5 --pi_wd 0.01 --practice_ascent_share 0.1 --practice_deep_first 1 --practice_deep_share 0.04 --practice_margin_power 2 --practice_moment_share 0.4 --practice_next 1500,0,3,0.5,0.15 --practice_real_arms 8 --practice_real_at 900,1400 --practice_real_body 64 --practice_real_cap 0.02 --practice_real_clips 1728 --practice_real_lead 75,145 --practice_real_mode distinct --practice_real_multi_gpu 1 --practice_real_share 0.16 --practice_real_top 64 --practice_risk 3.0 --practice_screen_at 500,900,1400 --practice_screen_fresh 1 --practice_screen_short 1 --practice_share 0.35 --practice_size 0.5 --real_vel_kick 0.25 --repeat_start_obs 1 --review_min_sec 25.0 --skip_r22 1 --term_pen 2.0 --train_friction 0.3 --utd 1.0 --vel_kick_scale 1.6 --warmup_steps 14 --warmup_wm_batches 128 --wm_batch 1536 --wm_body h+pos+vel+near+nvel+pd --wm_decay_at 500 --wm_decay_len 1000 --wm_ema 0.9 --wm_excursion 0.25 --wm_excursion_at 600 --wm_huber 3.0 --wm_low_share 0.3 --wm_lr_end 0.4 --wm_lr_mult 4.5 --wm_mirror 0.0 --wm_mom 0.9 --wm_muon_in 1 --wm_norm rms --wm_normuon 1 --wm_step_gamma 0.92 --wm_strapdown 1 --wm_sym 1'
+_LAFAN1_ENV = (
+    "XLA_FLAGS=--xla_disable_hlo_passes=triton-softmax-rewriter "
+    "XLA_PYTHON_CLIENT_MEM_FRACTION=0.88 "
+    "XMIMIC_ACTOR_SHARE_PI=1 XMIMIC_AOT_CACHE=1 XMIMIC_AOT_LOAD_WORKERS=2 "
+    "XMIMIC_AOT_MESSAGE_SHAPES=1 XMIMIC_BIN_SAMPLER=icdf XMIMIC_COMPILE_LPT=1 "
+    "XMIMIC_COMPILE_WORKERS=8 XMIMIC_CRITIC_ALIGN=128 XMIMIC_CROSS_NODE_CACHE=1 "
+    "XMIMIC_FAST_OPTS=ffistep,cbsplit4,ffiwm,ffiwmfit,elubf16,hnbf16,chain,native,once "
+    "XMIMIC_GAP_SPARSE=1 XMIMIC_GCLIP_MODE=rms XMIMIC_IMAG_SOA=1 XMIMIC_JIT_RESET=1 "
+    "XMIMIC_KIN_SOA=1 XMIMIC_LEAN_COLLECT=1 XMIMIC_LEAN_SIM=1 XMIMIC_LLVM_PAR=0 "
+    "XMIMIC_LOG_BG=1 XMIMIC_PERSIST_AUTOTUNE=1 XMIMIC_PREFETCH=1 XMIMIC_QUICK_START=1 "
+    "XMIMIC_RN_FUSE=1 XMIMIC_SAVE_READY=1 XMIMIC_SCREEN_SYM=1 XMIMIC_SCREEN_WIDTH=16384 "
+    "XMIMIC_SC_STAY=1 XMIMIC_SKIP_PI_SORT=1 XMIMIC_STEP_WM=1 XMIMIC_SYM_CHECK=cache "
+    "XMIMIC_TAIL_LEAN=1 XMIMIC_XLA_DESC=auto XMK_FASTMATH=1 XMK_FMAD=1 XMK_VEC8=2"
+)
+_LAFAN1_FLAGS = (
+    "--bones_store data/lafan1_compact "
+    "--physics nabla --nabla_hull 1 --nabla_iters 30 --nabla_defs SPLIT_POST_MINB=16 "
+    "--bones_curriculum 0 --full_sc 0 --body_every 1 --body_margin 0 "
+    "--nabla_max_contacts 0 --nabla_max_rows 0 --newton_contacts 1 --joint_torque_limit 1 "
+    "--train_friction 0.3 --p_init_gap 0.0 --leg_gap_w 0.0 --body_gap_w 0.0 --body_gap_lead 0.0 "
+    "--contact_reward 0.0 --eprobe_share 0.0 --skip_r22 1 --action_prior_rho 0.25 "
+    "--buffer_steps 300 --iterations 600 --ckpt_every 50 --utd 0.303 "
+    "--fail_reset 0.3 --fail_lead 1 --fail_decay 0.99 --def_share 0.8 --soft_k 2.0 --reset_keep_sq 1 "
+    "--max_episode_steps 125 --ep_long_share 0.25 --free_share 0.1 "
+    "--reset_push 0.25 --reset_push_size 1.6 "
+    "--hard_slots 0.25 --hard_follow 1.0 --hard_r22 0.6 --hard_lead 35 --wm_low_share 0.0 "
+    "--practice_share 0.0 --practice_risk 3.0 --practice_size 0.5 --practice_real_steps 1000 "
+    "--enc_hidden 1024,512,256 --dec_hidden 2048,1024,1024,512,256 "
+    "--wm_norm rms --wm_sym 1 --wm_mirror 0.0 --wm_window 8 --wm_step_gamma 0.96 "
+    "--wm_lr_mult 10.0 --wm_lr_end 0.4 --wm_decay_at 2500 --wm_decay_len 2000 "
+    "--wm_huber 3.0 --wm_mom 0.9 --wm_normuon 1 --wm_muon_in 1 --wm_strapdown 1 "
+    "--wm_ema 0.9 --wm_body h+pos+vel+near+nvel+pd --wm_batch 1024 --wm_batches 4 "
+    "--critic_epochs 2 --critic_minibatches 3 --critic_lr_mult 4.0 --critic_vmax 1 "
+    "--critic_sym 1 --critic_hlg 1 --critic_hlg_atoms 32 --critic_hlg_zero_init 1 "
+    "--critic_vclip_sym 1 --critic_norm rms --critic_hidden 512,256 --critic_muon 1 "
+    "--critic_normuon 1 --critic_rollouts 512 "
+    "--pi_sym 1 --pi_body 3 --pi_skip 3 --pi_muon_in 1 --pi_normuon 1 "
+    "--pi_beta1 0.85 --pi_mom 0.88 --ns_steps 3 --ns_polar 1 "
+    "--pi_gclip 2.0 --pi_gam 1.02 --cot_clip 3.0 --cot_clip_mode rms --term_pen 2.0 "
+    "--soft_height_horizon 64 --soft_tilt 1 --pi_white 0.2 --pi_white_every 10 --pi_wd 0.01 "
+    "--pi_lr_mult 13.0 --pi_lr_end 3.0 --pi_lr_cos 1 --lr_decay_fix 1 --lr_decay_ret 0.0 "
+    "--lr_decay_by 250 --lr_decay_len 150 --warmup_steps 32 "
+    "--pi_ema 0.9868 --pi_ema_end 0.997 --pi_ema_ramp 600 --pi_ema_warm 8.0 "
+    "--pi_batch 1024 --horizon_late 200,64,1024"
+)
+_LAFAN4_ENV = (
+    "XLA_PYTHON_CLIENT_MEM_FRACTION=0.88 "
+    "XMIMIC_ACTOR_HOLD=3 XMIMIC_ACTOR_SHARE_PI=1 XMIMIC_AOT_CACHE=1 XMIMIC_AOT_LOAD_WORKERS=4 "
+    "XMIMIC_AOT_MESSAGE_SHAPES=1 XMIMIC_ARENA_MB=0 XMIMIC_BIN_SAMPLER=icdf XMIMIC_COMPILE_LPT=1 "
+    "XMIMIC_COMPILE_WORKERS=4 XMIMIC_CRITIC_ALIGN=128 XMIMIC_CRIT_DEV=1,1 XMIMIC_CRIT_FEAT_W=1 "
+    "XMIMIC_CROSS_NODE_CACHE=1 XMIMIC_DISPATCH_THREADS=1 XMIMIC_DUMP_WM=0 XMIMIC_DYNAMIC_DECAY=1 "
+    "XMIMIC_FAST_OPTS=ffistep,cbsplit4,ffiwm,ffiwmfit,elubf16,hnbf16,chain,window,once "
+    "XMIMIC_FLAT_CONSTS=1 XMIMIC_GAP_BF16_OUT=0 XMIMIC_GAP_SPARSE=1 XMIMIC_GCLIP_MODE=rms "
+    "XMIMIC_HARD_FOLLOW_THR=0.1 XMIMIC_IMAG_SOA=1 XMIMIC_JIT_RESET=1 XMIMIC_KIN_SOA=1 "
+    "XMIMIC_LEAN_COLLECT=1 XMIMIC_LEAN_SIM=1 XMIMIC_LLVM_PAR=0 XMIMIC_LOG_BG=3 "
+    "XMIMIC_PACK_CARRY_W=1 XMIMIC_PACK_MSGS=1 XMIMIC_PAIR=1 XMIMIC_PAIR_AHEAD=1 "
+    "XMIMIC_PAIR_LWP=1 XMIMIC_PAIR_SERIAL=0 XMIMIC_PAIR_START=1 XMIMIC_PERSIST=1 "
+    "XMIMIC_PERSIST_AUTOTUNE=1 XMIMIC_PREFETCH=1 XMIMIC_PTX_CACHE=1 XMIMIC_PUT_ASYNC=1 "
+    "XMIMIC_QUICK_START=1 XMIMIC_RN_FUSE=1 XMIMIC_ROWS_BG=1 XMIMIC_SC_STAY=1 "
+    "XMIMIC_SKIP_PI_SORT=1 XMIMIC_STATS_HOST=1 XMIMIC_STATS_RIDE=1 XMIMIC_STEP_WM=1 "
+    "XMIMIC_SYM_AT=grad XMIMIC_SYM_CHECK=cache XMIMIC_TAIL_LEAN=1 XMIMIC_TEST_ACT_AOT=1 "
+    "XMIMIC_TOUCH=1 XMIMIC_TOUCH_WM=1 XMIMIC_UNIFY_PAIR_GRADS=1 XMIMIC_XLA_DESC=none "
+    "XMIMIC_XMF_OLD_WARM=0 XMK_FASTMATH=1 XMK_FMAD=1 XMK_VEC8=2 XMK_W1=0 XMK_XMF_SH=0"
+)
+_LAFAN4_FLAGS = (
+    "--bones_store data/lafan1_compact "
+    "--physics nabla --probe_physics nabla --nabla_hull 1 --nabla_defer 0 --nabla_iters 30 "
+    "--nabla_defs SPLIT_POST_MINB=16 --nabla_max_contacts 0 --nabla_max_rows 0 "
+    "--full_sc 0 --body_every 1 --body_margin 0 --bones_curriculum 0 "
+    "--fail_reset 0.3 --soft_k 2.0 --fail_lead 1 --fail_decay 0.99 --reset_keep_sq 1 "
+    "--def_share 0.8 --max_episode_steps 125 --ep_long_share 0.25 --src_share 0.0 "
+    "--hard_slots 0.25 --hard_follow 1.0 --hard_r22 0.6 --hard_lead 35 --hard_pi_p 0.0 "
+    "--wm_low_share 0.0 --enc_hidden 1024,512,256 --dec_hidden 2048,1024,1024,512,256 "
+    "--wm_norm rms --wm_sym 1 --wm_mirror 0.0 --wm_window 8 --wm_huber 3.0 --wm_strapdown 1 "
+    "--wm_lr_mult 4.5 --wm_lr_end 0.4 --wm_decay_at 2500 --wm_decay_len 2000 "
+    "--wm_mom 0.9 --wm_normuon 1 --wm_muon_in 1 --wm_ema 0.9 --wm_body h+pos+vel+near+nvel+pd "
+    "--wm_step_gamma 0.96 --wm_batch 1024 --wm_batches 4 "
+    "--critic_epochs 2 --critic_minibatches 3 --critic_lr_mult 4.0 --critic_vmax 1 "
+    "--critic_sym 1 --critic_hlg 1 --critic_hlg_atoms 32 --critic_hlg_zero_init 1 "
+    "--critic_vclip_sym 1 --critic_norm rms --critic_hidden 512,256 --critic_muon 1 "
+    "--critic_normuon 1 --critic_rollouts 768 "
+    "--pi_sym 1 --pi_gclip 2.0 --pi_gam 1.02 --pi_beta1 0.85 --pi_mom 0.88 "
+    "--ns_polar 1 --ns_steps 3 --pi_normuon 1 --pi_muon_in 1 --pi_skip 3 --pi_body 3 "
+    "--pi_in_blocks 1 --pi_in_polar 2 --pi_white 0.0 --pi_wd 0.01 "
+    "--pi_lr_cos 1 --lr_decay_fix 1 --lr_decay_ret 0.0 --lr_decay_interval 50 "
+    "--lr_decay_by 200 --lr_decay_len 416 --pi_lr_mult 9.31 --pi_lr_end 0.4 "
+    "--pi_ema 0.92 --pi_ema_end 0.985 --pi_ema_ramp 400 --pi_ema_warm 4.0 "
+    "--term_rot 1.5 --horizon 24 --horizon_late= --eprobe_share 0.0 --prober_gpu 0 "
+    "--max_minutes 0 --log_every 50 --ckpt_every 50 --iterations 600 --num_envs 4096 "
+    "--buffer_steps 300 --newton_contacts 0 --joint_torque_limit 0 --train_friction -1.0 "
+    "--action_prior_rho 0.25 --cot_clip 3.0 --cot_clip_mode rms --term_pen 2.0 "
+    "--pi_term_credit 1 --soft_tilt 1 --soft_height_horizon 64 "
+    "--p_init_gap 0.0 --leg_gap_w 0.0 --body_gap_w 0.0 --body_gap_lead 1.0 "
+    "--reset_push 0.0 --reset_push_size 1.6 --warmup_steps 16 "
+    "--pi_batch 1536 --utd 0.303"
+)
 FORMS = {
-    "best1": ("1GPU", "XMIMIC_LOG_BG=1 XMIMIC_LEAN_SIM=1 " + _COLLECT + " " + _LEARN_V4,
-              _RECIPE + " " + _HOLD4 + " " + _V3 + " " + _V4
-              + " --utd 0.35 --hard_follow 1.0 --wm_batches 4 --wm_batch 1024 --pi_batch 1024 "
-              + "--lr_decay_by 450 --lr_decay_len 350 --pi_lr_end 0.5"),
-    "best4": ("AWLL", _LAY + " XMIMIC_PAIR=1 XMIMIC_PAIR_SERIAL=1 XMIMIC_CRIT_DEV=2,3 XMIMIC_ARENA_MB=2048 XMIMIC_TOUCH=1 "
-              "XMIMIC_TOUCH_WM=1 XMIMIC_ROWS_BG=1 XMIMIC_LOG_BG=3 XMIMIC_LEAN_SIM=1 XMIMIC_PERSIST=1 XMIMIC_PAIR_AHEAD=1 "
-              "XMIMIC_PAIR_LWP=1 XMIMIC_SYM_AT=grad XMIMIC_PACK_CARRY_W=1 XMIMIC_CRIT_FEAT_W=1 " + _COLLECT + " " + _LEARN_V4,
-              _RECIPE + " --prober_gpu 0 " + _HOLD4 + " " + _V3 + " " + _V4
-              + " --utd 0.30 --wm_batches 5 --wm_batch 1536 --pi_batch 1536 "
-              + "--lr_decay_by 400 --lr_decay_len 300 --pi_lr_end 1.0"),
-    "best2": ("AL", "XMIMIC_AL_WM_TAIL=1 XMIMIC_FLAT_CONSTS=1 XMIMIC_ACTOR_HOLD=3 XMIMIC_LOG_BG=1 XMIMIC_LEAN_SIM=1 XMIMIC_SYM_AT=grad "
-              + _COLLECT + " " + _LEARN_V4,
-              _RECIPE + " --prober_gpu 0 " + _HOLD4 + " " + _V3 + " " + _V4
-              + " --utd 0.25 --wm_batches 5 --wm_batch 1536 --pi_batch 1536 --lr_decay_by 400 --lr_decay_len 300 --pi_lr_end 0.8"),
-    "best3": ("AWL", _LAY + " XMIMIC_LOG_BG=1 XMIMIC_LEAN_SIM=1 XMIMIC_SYM_AT=grad XMIMIC_CRIT_DEV=0 XMIMIC_CRIT_FEAT_W=1 "
-              + _COLLECT + " " + _LEARN_V4,
-              _RECIPE + " --prober_gpu 0 " + _HOLD4 + " " + _V3 + " " + _V4
-              + " --utd 0.25 --wm_batches 5 --wm_batch 1536 --pi_batch 1536 --lr_decay_by 400 --lr_decay_len 300 --pi_lr_end 0.8"),
-    "mach1": ("1GPU", _LEARN, _MJW),
-    "mach4": ("AWLP", _LAY + " XMIMIC_PROBER_PROC=1 XMIMIC_LOG_BG=1 " + _LEARN, _MJW),
+    "bones1": ("1GPU", _BONES1_ENV, _BONES1_FLAGS),
+    "bones4": ("AWLL", _BONES4_ENV, _BONES4_FLAGS),
+    "lafan1": ("1GPU", _LAFAN1_ENV, _LAFAN1_FLAGS),
+    "lafan4": ("AWLL", _LAFAN4_ENV, _LAFAN4_FLAGS),
 }
-FORMS["sim2real1"] = (FORMS["best1"][0], FORMS["best1"][1], FORMS["best1"][2] + " --sim2real 1")
-FORMS["sim2real4"] = (FORMS["best4"][0], FORMS["best4"][1], FORMS["best4"][2] + " --sim2real 1")
 
 
 def form(argv):
@@ -148,12 +216,19 @@ def runtime_defaults():
     inherit them): cuBLAS for every GEMM (Triton GEMM fusions are slower for these sizes on Hopper), 90 % of the GPU memory
     preallocated, and a persistent compilation cache (with XLA's autotuning cache) so that later runs load their programs
     instead of compiling them. Python tracebacks are left out of the compiled programs' metadata, which halves cache loads."""
+    from xmimic import ahead, early
+
     # Hopper (sm_90) wants L40S-bw spoof + cuBLAS; Blackwell (sm_120), Ada (sm_89) & Ampere sm_86 want native desc + Triton GEMM.
+    if os.environ.get("XMIMIC_XLA_DESC") != "auto":
+        xla_description()  # starts this process again, so before the card is asked
+    early.memory()
+    early.modules()
+    ahead.look()  # the code as this launch finds it
     cc, vram_mb, gpu_name = _gpu_info()
     arch_tag = _gpu_arch_tag(cc, gpu_name)
     if os.environ.get("XMIMIC_XLA_DESC") == "auto":
         os.environ["XMIMIC_XLA_DESC"] = "bw" if cc == (9, 0) else "none"
-    xla_description()
+        xla_description()
     desc_name = os.environ.get("XMIMIC_XLA_DESC", "")
     desc_tag = ""
     if desc_name not in ("", "none", "0"):
@@ -201,13 +276,15 @@ def runtime_defaults():
             aot_dir = aot_dir.rstrip("/") + "_" + desc_tag
         os.environ["XMIMIC_AOT_CACHE_DIR"] = aot_dir
     os.environ.setdefault("JAX_INCLUDE_FULL_TRACEBACKS_IN_LOCATIONS", "false")
-    return cc, vram_mb
+    os.environ.setdefault("JAX_SKIP_CUDA_CONSTRAINTS_CHECK", "1")
+    os.environ.setdefault("MUJOCO_GL", "disable")  # no window: MuJoCo looks for one in a process of its own
+    return arch_tag, vram_mb
 
 
 def main(argv=None):
     user_argv = sys.argv[1:] if argv is None else list(argv)
     argv = form(user_argv)
-    _, vram_mb = runtime_defaults()
+    card, vram_mb = runtime_defaults()
     explicit = {a.partition("=")[0] for a in user_argv}
     if 0 < vram_mb <= 14000:
         low = []
@@ -217,17 +294,33 @@ def main(argv=None):
         if low:
             print(f"low-VRAM GPU ({vram_mb} MiB): applying {' '.join(low)} (override with explicit flags)", flush=True)
             argv = argv + low
+    from xmimic import ahead, early
     from xmimic.config import parse_args
 
     cfg = parse_args(argv)
+    early.cards(cfg.gpus)
+    if cfg.layout in ("1GPU", "AWLL"):
+        if ahead.find(argv, card):  # does everything match an earlier launch? If not, no thread
+            ahead.start()
+    from xmimic.compact_io import prefetch
+
+    gc.disable()  # until runtime.freeze_gc: a start-up only allocates, and every pass over it costs 0.1 to 0.5 s
+    read = prefetch(cfg)  # the motion library is read while Python imports JAX
+    if cfg.layout in ("1GPU", "AWLL"):
+        ahead.give_to_jax()
     if cfg.layout == "1GPU":
+        if read is not None:
+            from xmimic.card_copy import first_use, to_card
+
+            first_use()
+            read.place(to_card)  # and goes to the card while Python imports the trainer
         from xmimic import single_gpu
 
-        single_gpu.run(cfg)
+        single_gpu.run(cfg, read)
     else:
         from xmimic import multi_gpu
 
-        multi_gpu.run(cfg)
+        multi_gpu.run(cfg, read)
 
 
 if __name__ == "__main__":

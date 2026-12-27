@@ -89,7 +89,7 @@ SOFTWARE.
 
 `assets/g1/scene.xml` and `assets/g1/meta.json` were exported from BlinkMimic's G1 scene (compiled by mjlab,
 Apache-2.0), which is built from Unitree's G1 description. `tools/download_data.sh` downloads the G1 meshes; they are not
-included here. Unitree's description is distributed under the BSD 3-Clause License:
+included here. `assets/g1/assets/newton_hulls.npz` has the convex hulls of these meshes. Unitree's description is distributed under the BSD 3-Clause License:
 
 ```
 BSD 3-Clause License
@@ -123,12 +123,41 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
+## MimicNow
+
+`assets/g1/gap_nets.npz` contains MimicNow's two networks for the gaps between body parts, converted to NumPy without other
+changes by `tools/convert_gap_nets.py`. `xmimic/gap_nets.py` (self-collision clearance penalty networks and `P_init` Gauss-Newton leg separation), the
+`action_prior_rho` velocity-feedforward reference option, and the `tools/eval_bones.py`
+BONES-SEED protocol helpers derive from or interface with MimicNow (https://github.com/wangyenjen/MimicNow, commit
+`07f72f375320cd3a3b7ab6db8d93742403cd8150`), licensed under the Apache License, Version 2.0
+(full text in [licenses/Apache-2.0.txt](licenses/Apache-2.0.txt)):
+
+```
+Copyright 2026 MimicNow authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+```
+
 ## Data
 
-The motion clips are LAFAN1 (Ubisoft La Forge; F. G. Harvey, M. Yurick, D. Nowrouzezahrai, C. Pal, "Robust Motion
+The LAFAN1 motion clips are from Ubisoft La Forge (F. G. Harvey, M. Yurick, D. Nowrouzezahrai, C. Pal, "Robust Motion
 In-betweening", ACM TOG / SIGGRAPH 2020), licensed CC BY-NC-ND 4.0, retargeted to the G1 in the Hugging Face dataset
-`lvhaidong/LAFAN1_Retargeting_Dataset`. They are not redistributed here. `figures/xmimic.gif` and any trained checkpoint
-derive from LAFAN1 and are for non-commercial use only.
+`lvhaidong/LAFAN1_Retargeting_Dataset`. They are not redistributed here. `figures/xmimic.gif` and any LAFAN1-trained
+checkpoint derive from LAFAN1 and are for non-commercial use only.
+
+Training data includes Motion Data by Bones Studio (https://bones.studio/). BONES-SEED is governed by its own dataset
+license; no motion clips, clip names, subset name lists, or taxonomy files (`bones_seed_categories.json`) are
+redistributed here. All preparation scripts read only the user's own authorized download.
 
 ## Dependencies
 

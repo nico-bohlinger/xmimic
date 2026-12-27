@@ -1,4 +1,4 @@
-"""TRACK NN (label ALGO): exact left-right equivariance of the policy and the world model by weight ties.
+"""exact left-right equivariance of the policy and the world model by weight ties.
 
 The robot, the physics, the reward and the observation are symmetric under the sagittal mirror M = diag(1, -1, 1)
 (algorithm.Mirror). Upstream uses that only as data augmentation of the world model (half of each batch is mirrored), and
@@ -33,6 +33,7 @@ from .motion import CONTROL_DT
 from .rot import mm3, quat_to_mat, so3_exp
 
 M3 = np.asarray([1.0, -1.0, 1.0], np.float32)
+_CHECK_FRAMES = 6000
 
 
 def infer_mirror_from_model(mj_model, joint_names, prefix: str = "robot/"):
@@ -133,20 +134,26 @@ def build(xm):
     inv = cat(_ident(1), R6, V, W, PJ, PJ)
     obs = cat(PJ, PJ, W, V, PJ, R6)  # mdp.obs: q, qd, body angular velocity, projected gravity, previous action, ref orientation
     goal = cat(*([cat(V, R6, V, W, PJ, PJ)] * c.goal_frames))  # motion.goal, per future frame
-    wm_in = cat(inv, PJ, XI)  # nets.wm_inputs: invariant features, action, context
+    wm_in = cat(inv, PJ, XI, *([nets.BODY.mirror(PJ)] if nets.BODY else []))  # nets.wm_inputs: invariant features, action, context
     wm_out = cat(V, W, V, W, PJ, PJ)  # nets.increments and nets.wm_targets
     ebody = tracked_body_vec_map(xm.meta["tracked_bodies"])
     crit_in = cat(inv, PJ, ebody, V, R6, XI, goal)
     crit_out = _ident(int(c.critic_hlg_atoms) if getattr(c, "critic_hlg", 0) else 1)
     z = swap(c.z_dim)
-    dec_in = cat(z, *([obs] * c.hist))
+    skip = [cat(V, R6, V, W, PJ, PJ)] * int(getattr(c, "pi_skip", 0))
+    dec_in = cat(z, *skip, *([obs] * c.hist))
+
+    enc_in = goal
+    if nets.PBODY:
+        more = nets.PBODY.mirror()
+        enc_in, dec_in = cat(goal, more[0]) if nets.PBODY.far else goal, cat(dec_in, more[1]) if nets.PBODY.near else dec_in
 
     def chain(first, hidden, last):
         return [first] + [swap(h) for h in hidden] + [last]
 
     maps = {"obs": obs, "goal": goal, "wm_in": wm_in, "wm_out": wm_out, "critic_in": crit_in, "critic_body": ebody,
             "act": PJ, "xi": XI,
-            "pi": {"enc": chain(goal, _widths(c.enc_hidden), z), "dec": chain(dec_in, _widths(c.dec_hidden), PJ)},
+            "pi": {"enc": chain(enc_in, _widths(c.enc_hidden), z), "dec": chain(dec_in, _widths(c.dec_hidden), PJ)},
             "wm": {"net": chain(wm_in, _widths(c.wm_hidden), wm_out)},
             "critic": {"net": chain(crit_in, _widths(getattr(c, "critic_hidden", "256,128")), crit_out)}}  # fmt: skip
     assert len(obs[0]) == xm.obs_dim and len(goal[0]) == xm.goal_dim and len(wm_in[0]) == xm.wm_in and len(wm_out[0]) == xm.wm_out
@@ -174,14 +181,16 @@ def app(x, m):
     return jnp.take(x, jnp.asarray(m[0]), axis=-1) * jnp.asarray(m[1])
 
 
-def proj_layer(layer, mi, mo, init=False):
+def proj_layer(layer, mi, mo, init=False, first=None):
     """One layer's leaves projected onto the tied set (init: weights and biases scaled by sqrt(2), gains stay)."""
     fw = float(np.sqrt(0.5)) if init else 0.5
     out = {}
+    given = mi
     for k, x in layer.items():
+        mi = tuple(np.asarray(v)[: x.shape[0]] for v in first) if k == "g" else given  # g (--pi_gate) reads the goal part of the network's input
         if k == "dyt_a":
             out[k] = x
-        elif k == "w":
+        elif k in ("w", "g"):
             y = _take(_take(x, mi, 0), mo, 1)
             if not _ones(mi):
                 y = y * jnp.asarray(mi[1], x.dtype)[:, None]
@@ -198,7 +207,7 @@ def proj_layer(layer, mi, mo, init=False):
 
 def proj_tree(tree, maps, init=False):
     """{name: [layer, ...]} with maps {name: [in map, hidden swaps ..., out map]}."""
-    return {name: [proj_layer(layer, maps[name][i], maps[name][i + 1], init) for i, layer in enumerate(layers)]
+    return {name: [proj_layer(layer, maps[name][i], maps[name][i + 1], init, maps[name][0]) for i, layer in enumerate(layers)]
             for name, layers in tree.items()}  # fmt: skip
 
 
@@ -214,6 +223,60 @@ def rn(st, m):
 def _err(a, b):
     a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
     return float(np.abs(a - b).max()), float(np.sqrt((b * b).mean()) + 1e-12)
+
+
+# These affect training but never enter the fixed-input symmetry test.
+_TRAINING_ONLY = frozenset({
+    "pi_lr_mult", "pi_lr_end", "pi_lr_cos", "lr_decay_by", "lr_decay_len", "wm_decay_at", "wm_decay_len",
+    "ns_steps", "real_vel_kick", "imag_vel_kick", "vel_kick_scale", "vel_kick_rise", "pi_hold_off",
+    "pi_wd", "pi_mom", "pi_in_polar", "pi_in_blocks", "wm_lr_mult", "practice_real_cap",
+})
+
+
+def check_cached(xm, maps):
+    """Reuse a passed check only for matching code, device, model, maps and BONES inputs."""
+    import hashlib
+    import time
+
+    from .aot_cache import AOTCache, AOTSpec, _canonical_json
+
+    start = time.perf_counter()
+    mo = xm.motion
+    cache = AOTCache.from_env(xm, xm.cfg)
+    if cache is None or not __debug__:
+        return check(xm, maps)
+
+    device, = mo.root_p.devices()
+    metadata = cache._metadata(AOTSpec("symmetry", None, ()), [device])
+    metadata["structural_cfg"] = {k: v for k, v in metadata["structural_cfg"].items() if k not in _TRAINING_ONLY}
+    digest = hashlib.sha256(_canonical_json(metadata))
+    # check() reads at most this prefix plus its goal lookahead. Include clip ends for clamping.
+    stop = min(mo.num_frames, _CHECK_FRAMES + xm.cfg.goal_frames)
+    sample = mo.root_p[:stop], mo.rest_fp16[:stop], mo.clip_id[:stop], mo.clip_end
+    inputs = (maps, xm.ref, xm.layout.center, xm.layout.scale, sample)
+    leaves, tree = jax.tree.flatten(inputs)
+    digest.update(repr(tree).encode())
+    for x in leaves:
+        a = np.asarray(x)
+        digest.update(repr((a.shape, a.dtype.str)).encode())
+        digest.update(a.tobytes())
+    stamp = digest.hexdigest()
+    path = cache.directory / "checks" / f"symmetry_{stamp}.ok"
+    try:
+        if cache.mode != "refresh" and path.is_file() and path.read_bytes() == stamp.encode():
+            print(f"SYMCHECK cached {stamp[:12]} in {time.perf_counter() - start:.2f}s", flush=True)
+            return
+    except OSError:
+        pass
+
+    check(xm, maps)
+    print(f"SYMCHECK verified {stamp[:12]} in {time.perf_counter() - start:.2f}s", flush=True)
+    if cache.mode in ("readwrite", "refresh"):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(stamp.encode())
+        except OSError as err:
+            print(f"SYMCHECK could not save result: {err}", flush=True)
 
 
 def check(xm, maps, verbose=True):
@@ -248,17 +311,33 @@ def check(xm, maps, verbose=True):
     # 3. world-model inputs and targets
     sd = bool(getattr(c, "wm_strapdown", 0))
     xin, xinm = L.normalize(xi), L.normalize(xim)
-    res.append(("wm_in", *_err(nets.wm_inputs(Sm, am, xinm, strapdown=sd), app(nets.wm_inputs(S, a, xin, strapdown=sd), maps["wm_in"]))))
+    x1, x2 = nets.wm_inputs(Sm, am, xinm, strapdown=sd), app(nets.wm_inputs(S, a, xin, strapdown=sd), maps["wm_in"])
+    n = x1.shape[1] - (nets.BODY.F if nets.BODY else 0)
+    res.append(("wm_in", *_err(x1[:, :n], x2[:, :n])))
+    body = [("wm_in, body features", *_err(x1[:, n:], x2[:, n:]))] if nets.BODY else []
     res.append(("wm_targets", *_err(nets.wm_targets(Sm, S1m, CONTROL_DT, strapdown=sd), app(nets.wm_targets(S, S1, CONTROL_DT, strapdown=sd), maps["wm_out"]))))
     res.append(("increments", *_err(nets.increments(Sm, S1m, strapdown=sd), app(nets.increments(S, S1, strapdown=sd), maps["wm_out"]))))
     # 4. the goal, on the real motion library and its mirror image
     mo = xm.motion
-    tb = list(xm.meta["tracked_bodies"])
-    bperm = np.asarray([tb.index(n.replace("left_", "@").replace("right_", "left_").replace("@", "right_")) for n in tb], dtype=np.int64)
-    mom = dataclasses.replace(mo, goal_tab=None, root_p=mo.root_p * M3, root_R=mo.root_R * Mm, root_v_local=mo.root_v_local * M3,
-                              root_w_local=mo.root_w_local * (-M3), q=mir.joints(mo.q), qd=mir.joints(mo.qd),
-                              body_p=mo.body_p[:, bperm, :] * M3)  # fmt: skip
-    fr = jnp.arange(0, min(int(mo.num_frames), 6000), 31)
+    fr = jnp.arange(0, min(int(mo.num_frames), _CHECK_FRAMES), 31)
+    if getattr(mo, "is_compact", False):
+        m_end = min(int(mo.num_frames), int(fr[-1]) + int(c.goal_frames) + 2)
+        rp_s = mo.root_p[:m_end]
+        rf_s = mo.rest_fp16[:m_end].astype(jnp.float32)
+        R_m = (rf_s[:, :9].reshape(-1, 3, 3) * Mm).reshape(-1, 9)
+        v_m = rf_s[:, 9:12] * M3
+        w_m = rf_s[:, 12:15] * (-M3)
+        q_m = mir.joints(rf_s[:, 15 : 15 + J])
+        qd_m = mir.joints(rf_s[:, 15 + J : 15 + 2 * J])
+        rf_m = jnp.concatenate((R_m, v_m, w_m, q_m, qd_m), -1).astype(mo.rest_fp16.dtype)
+        mom = dataclasses.replace(mo, root_p=rp_s * M3, rest_fp16=rf_m, clip_id=mo.clip_id[:m_end],
+                                  clip_end=jnp.minimum(mo.clip_end, m_end - 1), num_frames=m_end)
+    else:
+        tb = list(xm.meta["tracked_bodies"])
+        bperm = np.asarray([tb.index(n.replace("left_", "@").replace("right_", "left_").replace("@", "right_")) for n in tb], dtype=np.int64)
+        mom = dataclasses.replace(mo, goal_tab=None, root_p=mo.root_p * M3, root_R=mo.root_R * Mm, root_v_local=mo.root_v_local * M3,
+                                  root_w_local=mo.root_w_local * (-M3), q=mir.joints(mo.q), qd=mir.joints(mo.qd),
+                                  body_p=mo.body_p[:, bperm, :] * M3)  # fmt: skip
     g = mo.goal(fr, c.goal_frames)
     res.append(("goal", *_err(mom.goal(fr, c.goal_frames), app(g, maps["goal"]))))
     # 4b. critic input features (invariance under sagittal mirror)
@@ -272,6 +351,8 @@ def check(xm, maps, verbose=True):
     res.append(("default_q", *_err(mir.joints(q0), q0)))
     res.append(("action_scale", *_err(alpha[jnp.asarray(mir.perm)] * jnp.ones_like(alpha), alpha)))
     bad = [r for r in res if r[1] > 1e-4 * max(1.0, r[2])]
+    bad += [r for r in body if r[1] > 1e-2 * max(1.0, r[2])]  # tanh(h / 1 cm) multiplies rounding errors by 100
+    res += body
     # 6. the networks with random tied weights and random symmetric normalizers, float32 accumulation
     mm_out, nets.MM_OUT = nets.MM_OUT, jnp.float32
     try:

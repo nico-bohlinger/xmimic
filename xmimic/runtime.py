@@ -22,13 +22,16 @@ from . import nets
 _TRANSIENT_COMPILE_RE = re.compile(r"ptxas|nvlink|CUDA_ERROR|RESOURCE_EXHAUSTED")
 
 
-def freeze_gc():
+def freeze_gc(collect=True):
     """Call right before the training clock starts: everything allocated during setup (modules, traced and compiled
     programs) moves to the permanent generation, so a full collection only scans the few objects the training loop keeps
     alive. Otherwise a generation-2 collection every ~500 iterations holds the GIL long enough to idle the GPUs of the
-    multi-GPU layouts (AWLP dropped from 36 to 27 it/s in those log intervals)."""
-    gc.collect()
+    multi-GPU layouts (AWLP dropped from 36 to 27 it/s in those log intervals). train.py switches the collector off at the
+    launch, it runs again from here. ``collect=False``: a quick start leaves nothing to collect (0.2 to 0.5 s)."""
+    if collect:
+        gc.collect()
     gc.freeze()
+    gc.enable()
 
 
 def patch_cross_node_jax_cache() -> bool:
@@ -50,6 +53,16 @@ def patch_cross_node_jax_cache() -> bool:
         return True
     except Exception:
         return False
+
+
+def learner_options(cfg):
+    """--learner_xla "key:value,...": compile options for the learner programs only (unlike XLA_FLAGS not applied to the
+    programs with MuJoCo Warp physics). CONCURRENT command-buffer scheduling is ~3 % faster on the learners and 5 % slower on
+    the physics of MuJoCo Warp. The training program of one card holds both: 1 % faster with NablaEngine."""
+    opts = dict(x.split(":", 1) for x in cfg.learner_xla.split(",") if x)
+    if "place" in os.environ.get("XMIMIC_FAST_OPTS", "").split(","):  # products and kernels read and write their step of a stack where it is (chain.room)
+        opts["xla_gpu_enable_dynamic_slice_fusion"] = True
+    return {"compiler_options": opts} if opts else {}
 
 
 def compile_all(jobs, names=None, weights=None):
@@ -114,13 +127,62 @@ def export_policy(path, avg, meta_extra, test=None):
     params, bufs = avg
     for name in ("enc", "dec"):
         for i, layer in enumerate(params[name]):
-            for k, v in layer.items():  # w, b and the norm leaves (TRACK NN)
+            for k, v in layer.items():  # w, b and the norm leaves
                 flat[f"{name}.{i}.{k}"] = np.asarray(v, np.float32)
     for name in ("obs_norm", "goal_norm"):
         for k, v in bufs[name].items():
             flat[f"{name}.{k}"] = np.asarray(v, np.float32)
     np.savez(path + ".tmp.npz", **flat, meta=json.dumps(meta_extra))
     os.replace(path + ".tmp.npz", path)
+
+
+def _flat_wm_tree(prefix: str, tree, out: dict):
+    def _key_part(k):
+        if hasattr(k, "key"):
+            return str(k.key)
+        if hasattr(k, "idx"):
+            return str(k.idx)
+        if hasattr(k, "name"):
+            return str(k.name)
+        return str(k)
+    for path, val in jax.tree_util.tree_flatten_with_path(tree)[0]:
+        arr = jax.device_get(val)
+        if str(getattr(arr, "dtype", "")) == "bfloat16":
+            arr = np.asarray(arr, dtype=np.float32)
+        else:
+            arr = np.asarray(arr)
+        name = ".".join((prefix,) + tuple(_key_part(k) for k in path))
+        out[name] = arr
+
+
+def dump_wm_state(path, wm, wm_avg, wm_b, meta_extra):
+    """Atomically save post-update world-model weights, optional EMA weights, and normalizers (exact dot-key format)."""
+    flat = {}
+    _flat_wm_tree("wm", wm, flat)
+    has_avg = wm_avg is not None
+    if has_avg:
+        _flat_wm_tree("wm_avg", wm_avg, flat)
+    _flat_wm_tree("wm_b", wm_b, flat)
+    meta = dict(meta_extra, wm_avg_present=bool(has_avg))
+    tmp = path + ".tmp.npz"
+    with open(tmp, "wb") as f:
+        np.savez(f, **flat, meta_json=json.dumps(meta))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    dfd = os.open(os.path.dirname(os.path.abspath(path)) or ".", os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+    return path
+
+
+def test_inputs(xm, cfg):
+    """(function, arguments) of the checkpoint's test vector: four observation histories and four goals."""
+    key, _ = jax.random.split(jax.random.PRNGKey(1234))
+    make = lambda motion, key, frames: (0.5 * jax.random.normal(key, (4, cfg.hist, xm.obs_dim)), motion.goal(frames, cfg.goal_frames))  # noqa: E731
+    return make, (xm.motion, key, jnp.asarray([100, 5000, 100000, 300000], jnp.int32))
 
 
 class RunLog:
@@ -134,8 +196,11 @@ class RunLog:
     COLS = ["iteration", "wall_min", "sim_steps", "wm", "wm8", "pi", "v", "ir", "gn", "surv", "sim_r", "ep_len", "ep_ret", "term_frac",
             "it_per_s", "lr", "pi_lr", "nonfinite"]  # fmt: skip
 
-    def __init__(self, xm, cfg, t0, avg_template, args_meta, extra_cols=(), motion_dev=None):
+    def __init__(self, xm, cfg, t0, avg_template, args_meta, extra_cols=(), motion_dev=None, test=None, test_act_prog=None, test_act_dev=None):
+        """``test``: the inputs of the test vector (test_inputs), if they exist already."""
         self.cfg, self.t0, self.args_meta = cfg, t0, args_meta
+        self.skip_reward = xm.skip_collection_reward
+        self.source_states = getattr(xm.motion, "library_sha256", "")
         self.cols = self.COLS + list(extra_cols)
         self.f = open(os.path.join(cfg.log_dir, "train_log.csv"), "a")
         self.f.write(",".join(self.cols) + "\n")
@@ -143,21 +208,25 @@ class RunLog:
         self.unflat = make_unflat(avg_template)
         self.pool = concurrent.futures.ThreadPoolExecutor(1)
         self.futures = []
+        self.budget_saved = False
         # the checkpoint's test vector (tools/xmimic_to_blink.py checks the converted policy against it), on the CPU
         self.cpu = jax.devices("cpu")[0]
+        self.test_act_prog = test_act_prog
+        self.test_act_dev = test_act_dev
+        self._test_in_dev = None
 
         def make_test():
             t_m = time.time()
             def build(mo):
-                kt1, _ = jax.random.split(jax.random.PRNGKey(1234))
-                if os.environ.get("XMIMIC_LOG_BG", "0") == "3":  # TRACK LAYOUT generation 14: one program instead of about 60 eager ones
+                if test is not None:
+                    return test() if callable(test) else test
+                make, args = test_inputs(xm, cfg)
+                if os.environ.get("XMIMIC_LOG_BG", "0") == "3":  # one program instead of about 60 eager ones
                     try:
-                        return jax.jit(lambda m_, k_, i_: (0.5 * jax.random.normal(k_, (4, cfg.hist, xm.obs_dim)), m_.goal(i_, cfg.goal_frames)))(
-                            mo, kt1, np.asarray([100, 5000, 100000, 300000], np.int32))
+                        return jax.jit(make)(mo, *args[1:])
                     except Exception as e_:  # noqa: BLE001
                         print(f"LOG_BG 3: the one-program test vector failed ({e_!r}), eager form"[:300], flush=True)
-                oh = 0.5 * jax.random.normal(kt1, (4, cfg.hist, xm.obs_dim))
-                return oh, mo.goal(jnp.asarray([100, 5000, 100000, 300000], jnp.int32), cfg.goal_frames)
+                return make(mo, *args[1:])
 
             if motion_dev is not None and os.environ.get("XMIMIC_LOG_BG", "0") in ("1", "2", "3"):
                 # PROBE generation 8: in the checkpoint thread these eager programs must not run on the actor card (Warp
@@ -168,9 +237,11 @@ class RunLog:
             else:
                 oh, g = build(xm.motion)
             self.test_in = jax.device_put((oh, g), self.cpu)
+            if self.test_act_prog is not None:
+                self._test_in_dev = jax.device_put((oh, g), self.test_act_dev)
             return time.time() - t_m
 
-        # PROBE track, XMIMIC_LOG_BG=1 (machinery, same clock, same values): the test vector is about 60 small eager programs
+        # XMIMIC_LOG_BG=1 (machinery, same clock, same values): the test vector is about 60 small eager programs
         # that compile at their first use (MEASURED: 1.7 to 2.0 s of host time on an L40S box). Upstream builds it on the
         # main thread inside the training clock, between the warm-up and the first iteration, while every card idles. Only
         # the checkpoint writer reads it, and that writer is this pool's one thread. So the same calls run there, first in
@@ -193,7 +264,7 @@ class RunLog:
             self.futures.append(self.pool.submit(make_test_bg))
         else:
             make_test()
-        self.test_act = jax.jit(lambda avg, oh, g: nets.pi_apply(avg[0], avg[1], oh, g, xm.ref))
+        self.test_act = None if self.test_act_prog is not None else jax.jit(lambda avg, oh, g: nets.pi_apply(avg[0], avg[1], oh, g, xm.ref))
         self.done, self.q = {}, queue.Queue()
         if getattr(cfg, "census", 0):  # PROBE generation 9: the maps that the census reader needs
             mo = xm.motion
@@ -204,16 +275,30 @@ class RunLog:
 
     def _watch(self):
         while True:
-            it, st, ev = self.q.get()
+            it, st, ev, save = self.q.get()
             jax.block_until_ready(st)
-            self.done[it] = time.time()
+            now = self.done[it] = time.time()
+            if save is not None:
+                # The writer can start while dispatch of the next GPU chunk is still blocking the host.
+                self.futures.append(self.pool.submit(self._ckpt_ready, it, now, st["sim_steps"], save))
+                self.done[("queued", it)] = True
             ev.set()
 
-    def submitted(self, it, st):
-        """Call right after dispatching the work whose stats ``st`` end at iteration ``it``."""
+    def _ckpt_ready(self, it, now, steps, avg_flat):
+        self._ckpt(it, now - self.t0, float(jax.device_get(steps)[-1]), avg_flat)
+
+    def submitted(self, it, st, avg_flat=None):
+        """Queue a fixed-iteration save before dispatching the next chunk on a single GPU."""
         ev = threading.Event()
-        self.q.put((it, st, ev))
+        c = self.cfg
+        save = None
+        if (avg_flat is not None and c.layout == "1GPU" and not c.max_minutes
+                and os.environ.get("XMIMIC_SAVE_READY") == "1"
+                and ((c.ckpt_every > 0 and it % c.ckpt_every == 0) or it >= c.iterations)):
+            save = avg_flat
+            jax.copy_to_host_async((save, st["sim_steps"]))
         self.done[("ev", it)] = ev
+        self.q.put((it, st, ev, save))
 
     def add(self, it, st, avg_flat, extra=None):
         """Stats of the work ending at iteration ``it`` (waits until it is done); returns the training minutes so far."""
@@ -242,12 +327,19 @@ class RunLog:
                    "sim_r": float(s["r"].sum() / max(s["n_coll"].sum(), 1)), "ep_len": ep_len, "ep_ret": ep_ret,
                    "term_frac": float(s["term_sum"].sum()) / max(nd, 1), "it_per_s": ips, "lr": float(s["lr"][-1]),
                    "pi_lr": float(s["pi_lr"][-1]), "nonfinite": int(s["nonfinite"][-1]), **(extra or {})}  # fmt: skip
+            if self.skip_reward:
+                row["sim_r"] = row["ep_ret"] = float("nan")
+            self.last_ep_ret = row["ep_ret"]
+            self.last_sim_r = row["sim_r"]
+            live = f"ep_len {ep_len:.1f}"
+            if not self.skip_reward:
+                live = f"sim_r {row['sim_r']:.3f} {live} ep_ret {ep_ret:.3f}"
             self.f.write(",".join(f"{row[k]:.6g}" if isinstance(row[k], float) else str(row[k]) for k in self.cols) + "\n")
             self.f.flush()
-            probe = (f" | probe fails {int(s['ep_n_fail'][-1])}" if "ep_n_fail" in s else "") + "".join(
+            probe = (f" | probe fails {int(s['ep_n_fail'][-1])}" if "ep_n_fail" in s else "") + (f" | searched {int(s['searched'].sum())} pulled {int(s['pulled'].sum())}" if "pulled" in s else "") + "".join(
                 f" | {k} {v}" for k, v in (extra or {}).items())
             print(f"it {it} | {row['wall_min']:.2f} min | wm {row['wm']:.4f} e8 {row['wm8']:.4f} | pi {row['pi']:.3f} v {row['v']:.4f} "
-                  f"imag_r {row['ir']:.3f} surv {row['surv']:.3f} | sim_r {row['sim_r']:.3f} ep_len {ep_len:.1f} ep_ret {ep_ret:.3f} "
+                  f"imag_r {row['ir']:.3f} surv {row['surv']:.3f} | {live} "
                   f"term {row['term_frac']:.2f} | {ips:.2f} it/s | pi_lr {row['pi_lr']:.2e}{probe}", flush=True)  # fmt: skip
             if "n_mismatch" in s and s["n_mismatch"].sum() > 0:
                 print(f"WARNING: the host's collection counts disagree with the device schedule in {int(s['n_mismatch'].sum())} "
@@ -256,15 +348,26 @@ class RunLog:
             if self.decay_at < 0 <= da:
                 self.decay_at = da
                 print(f"lr decay trigger at it {da} (ep_ret {ep_ret:.3f})", flush=True)
-        if (c.ckpt_every > 0 and it % c.ckpt_every == 0) or it >= c.iterations:
+        # Save at the first timed stop. Already dispatched work may still log a later interval.
+        minutes = (now - self.t0) / 60
+        at_limit = minutes >= c.max_minutes > 0
+        due = (c.ckpt_every > 0 and it % c.ckpt_every == 0) or it >= c.iterations
+        if not self.done.pop(("queued", it), False) and not self.budget_saved and (due or at_limit):
             self.futures.append(self.pool.submit(self._ckpt, it, now - self.t0, float(st["sim_steps"][-1]), avg_flat))
-        return (now - self.t0) / 60
+            self.budget_saved = at_limit
+        return minutes
 
     def _ckpt(self, it, wall, sim_steps, avg_flat):
-        avg = self.unflat(np.asarray(jax.device_get(avg_flat)))
-        test_a = self.test_act(jax.device_put(avg, self.cpu), *self.test_in)
-        export_policy(os.path.join(self.cfg.log_dir, f"ckpt_{it:06d}.npz"), avg,
-                      {"iteration": it, "wall_time": wall, "sim_steps": sim_steps, "args": self.args_meta}, (*self.test_in, test_a))
+        avg_np = np.asarray(jax.device_get(avg_flat), np.float32)
+        avg = self.unflat(avg_np)
+        if self.test_act_prog is not None:
+            test_a = np.asarray(jax.device_get(self.test_act_prog(jax.device_put(avg_np, self.test_act_dev), *self._test_in_dev)))
+        else:
+            test_a = self.test_act(jax.device_put(avg, self.cpu), *self.test_in)
+        info = {"iteration": it, "wall_time": wall, "sim_steps": sim_steps, "args": self.args_meta}
+        if self.source_states:
+            info["training_states_sha256"] = self.source_states
+        export_policy(os.path.join(self.cfg.log_dir, f"ckpt_{it:06d}.npz"), avg, info, (*self.test_in, test_a))
 
     def close(self):
         for fu in self.futures:
@@ -283,7 +386,7 @@ def run_pipelined(dispatch, log, iterations, max_minutes=0.0, on_done=None):
         if it < iterations and not stop:
             cur = dispatch()
             it = cur[0]
-            log.submitted(it, cur[1])
+            log.submitted(*cur)
         if prev is not None:
             extra = on_done(prev[0], prev[2]) if on_done else None
             if log.add(*prev, extra=extra) >= max_minutes > 0 and not stop:

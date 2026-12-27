@@ -35,7 +35,7 @@ _MOTION_CACHE = {}
 # small learner sizes for numerics (the program structure does not depend on the widths)
 SMALL = dict(num_envs=32, buffer_steps=48, pi_batch=64, wm_batch=64, enc_hidden="64,48,32,16", dec_hidden="64,48,32,16",
              wm_hidden="64,64,64", eprobe_share=0.0, critic_minibatches=4, critic_epochs=2, wm_batches=3)
-# TRACK NN: extra Config fields of a variant under test, "name=value:name=value" (values are strings, ints or floats)
+# extra Config fields of a variant under test, "name=value:name=value" (values are strings, ints or floats)
 for _kv in filter(None, os.environ.get("XM_TEST_FLAGS", "").split(":")):
     _k, _v = _kv.split("=", 1)
     SMALL[_k] = type(getattr(Config, _k))(_v)
@@ -129,7 +129,7 @@ def make_state(xm, seed=0):
         if "ln_g" in layer:
             layer["ln_g"] = 1 + 0.1 * jax.random.normal(next(ks), layer["ln_g"].shape)
             layer["ln_b"] = 0.1 * jax.random.normal(next(ks), layer["ln_b"].shape)
-    kn = jax.random.PRNGKey(4242)  # TRACK NN: every other norm leaf away from its start value (own key: the stream above is unchanged)
+    kn = jax.random.PRNGKey(4242)  # every other norm leaf away from its start value (own key: the stream above is unchanged)
     for is_wm, layer in [(True, l_) for l_ in wm["net"]] + [(False, l_) for l_ in [*pi["enc"], *pi["dec"], *critic["net"]]]:
         for k_ in list(layer):
             if k_ in ("w", "b") or (is_wm and k_ in ("ln_g", "ln_b")):

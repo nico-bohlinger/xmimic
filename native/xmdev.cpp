@@ -1,4 +1,4 @@
-// TRACK LEARNER generation 11: XLA's device description as a launch setting (a preloaded library, no change of jaxlib).
+// XLA's device description as a launch setting (a preloaded library, no change of jaxlib).
 // XLA (jaxlib 0.7.2) binds the CUDA driver through stub trampolines that call dlsym on the handle of libcuda.so.1, and it
 // builds its device description (the input of the fusion cost model) from cuDeviceGetAttribute: 36 memory clock kHz, 37
 // memory bus bits (memory rate = 2 * clock * bits / 8), 38 L2 bytes, 13 clock kHz, 16 SM count. This library defines dlsym:

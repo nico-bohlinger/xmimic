@@ -35,7 +35,9 @@ import numpy as np
 from jax._src.lib import xla_client
 from jax.experimental import serialize_executable
 
+from . import ahead
 from .runtime import _TRANSIENT_COMPILE_RE
+from .slim import slim
 
 SCHEMA_VERSION = 1
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -48,10 +50,30 @@ _TRANSIENT_NON_STRUCTURAL_CFG = frozenset({
     "ckpt_every",
     "clock_prime",
     "motion_dir",
+    # Host-side screening and scheduling, outside the compiled training steps.
+    "wm_screen_path", "screen_every_sec", "screen_lead_frames",
+    "review_min_sec", "review_start_ret", "review_start_sec", "practice_screen_sec", "practice_screen_at", "practice_screen_fresh", "practice_watch_every",
+    # Contents of these assets are checked in _asset_hashes.
+    "bones_categories", "gap_nets_path",
+    # Scalar state and phase inputs. Presence of a second phase is part of the argument ABI.
+    "practice_next", "practice_share", "practice_risk", "practice_size", "practice_repeat",
+    "practice_decay", "practice_clip_prior",
+    "practice_real_at", "practice_real_clips", "practice_real_steps", "practice_real_share", "practice_real_near", "practice_real_by_margin", "practice_real_lead", "practice_real_aim", "practice_real_arms", "practice_real_from_avg", "practice_real_rare", "practice_real_all", "practice_real_kinds", "practice_real_close", "practice_real_min_steps", "practice_real_part", "practice_real_mirrors", "practice_real_floor_tail", "practice_real_second",
+    "practice_even", "practice_moments", "practice_postures",
+    "practice_real_cap", "practice_real_also", "practice_real_top", "practice_real_min_step", "practice_real_dedup", "practice_real_mode", "practice_real_close_mode",
+    "practice_moment_share", "practice_posture_share",
 })
 _IGNORED_XMIMIC_ENV = frozenset({
     "XMIMIC_AOT_CACHE",
     "XMIMIC_AOT_CACHE_DIR",
+    "XMIMIC_STATE_FROM",
+    "XMIMIC_STATE_TO",
+    "XMIMIC_PREFETCH",
+    "XMIMIC_QUICK_START",
+    "XMIMIC_AOT_LOAD_WORKERS",
+    "XMIMIC_AOT_MESSAGE_SHAPES",
+    "XMIMIC_SCREEN_DEVS",
+    "XMIMIC_SCREEN_WIDTH",
     "XMIMIC_AOT_PROGRAM_REUSE",
     "XMIMIC_AOT_VERIFY_SAVE",
     "XMIMIC_COMPILE_WORKERS",
@@ -67,8 +89,18 @@ _IGNORED_XMIMIC_ENV = frozenset({
     "XMIMIC_ROWS_BG",
     "XMIMIC_ROLE_PROF",
     "XMIMIC_PAIR_PROF",
+    "XMIMIC_SYM_CHECK",
+    "XMIMIC_AHEAD",
+    "XMIMIC_KERNELS_BESIDE",
+    "XMIMIC_PTX_CACHE",
+    "XMIMIC_PTX_CACHE_DIR",
+    "XMIMIC_XMF_OLD_WARM",
+    "XMIMIC_PAIR_START",
+    "XMIMIC_SCREEN_RANK",
+    "XMIMIC_STACK_EXPORT",
+    "XMIMIC_DUMP_WM",
 })
-_EXCLUDED_AST_FILES = frozenset({"xmimic/evaluate.py", "xmimic/evaluate_clips.py"})
+_EXCLUDED_AST_FILES = frozenset({"xmimic/evaluate.py", "xmimic/ahead.py", "xmimic/early.py"})  # nothing in them reaches a program
 _LOC_RE = re.compile(r"\s+loc\((?:#loc\d*|\"[^\"]*\"|unknown)\)")
 _LOC_DEF_RE = re.compile(r"^#loc.*$", re.MULTILINE)
 _INFO_RE = re.compile(r'jax\.(?:arg|result)_info = "[^"]*"')
@@ -178,8 +210,6 @@ def _file_sha256(path: Path) -> str:
     if not path.is_file():
         return ""
     h = hashlib.sha256()
-    st = path.stat()
-    h.update(f"{st.st_size}:{st.st_mtime_ns}:".encode("utf-8"))
     with path.open("rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
@@ -187,11 +217,39 @@ def _file_sha256(path: Path) -> str:
 
 
 def _ffi_lib_sha256(repo_root: Path) -> str:
-    """Hash native FFI libraries (size + mtime_ns + sha256) so rebuilding libxmk.so never serves stale executables."""
+    """Hash the bytes of the native FFI libraries, so that a changed libxmk.so never serves stale executables and an equal copy compiles nothing."""
     env_lib = os.environ.get("XMIMIC_FFI_LIB", "")
-    libs = [Path(env_lib)] if env_lib else [repo_root / "native" / "bin" / "libxmk.so", repo_root / "native" / "bin" / "libxmdev.so"]
+    libs = [Path(env_lib)] if env_lib else [repo_root / "native" / "bin" / "libxmk.so", repo_root / "native" / "bin" / "libxmdev.so", repo_root / "native" / "bin" / "libxmf.so"]
+    libs += sorted((repo_root / "native").glob("*.cuh"))  # kernel texts that the library compiles: a stored program names them by their hash
     parts = [f"{p.name}:{_file_sha256(p)}" for p in libs if p.is_file()]
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest() if parts else ""
+
+
+def _asset_hashes(repo_root: Path, cfg: Any) -> dict[str, str]:
+    """Constants captured during tracing, keyed by content so copied assets stay reusable."""
+    root = repo_root / "assets" / "g1"
+    files = {"scene.xml": root / "scene.xml", "meta.json": root / "meta.json"}
+    for path in (root / "assets").rglob("*"):
+        files[path.relative_to(root).as_posix()] = path
+    if getattr(cfg, "bones_curriculum", 0):
+        # The sampler captures the category assignments as constants, not runtime arrays.
+        store = Path(getattr(cfg, "bones_store", ""))
+        default = store / "curricula" / "bones_seed_categories.json"
+        files["bones_categories"] = Path(getattr(cfg, "bones_categories", "") or default)
+    if any(getattr(cfg, k, 0) > 0 for k in ("p_init_gap", "leg_gap_w", "body_gap_w")):
+        files["gap_nets.npz"] = Path(getattr(cfg, "gap_nets_path", "") or root / "gap_nets.npz")
+    out = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in files.items() if path.is_file()}
+    if getattr(cfg, "practice_posture_share", 0) > 0 and getattr(cfg, "practice_posture_path", ""):
+        pp = Path(getattr(cfg, "practice_posture_path")).expanduser()
+        if pp.is_file():
+            st = pp.stat()
+            out["practice_posture_stat"] = f"{st.st_size}:{st.st_mtime_ns}"
+    if getattr(cfg, "practice_moment_share", 0) > 0 and getattr(cfg, "practice_moment_path", ""):
+        mp = Path(getattr(cfg, "practice_moment_path")).expanduser()
+        if mp.is_file():
+            st = mp.stat()
+            out["practice_moment_stat"] = f"{st.st_size}:{st.st_mtime_ns}"
+    return out
 
 
 def _sim_identity(xm: Any) -> dict[str, Any]:
@@ -209,7 +267,27 @@ def _sim_identity(xm: Any) -> dict[str, Any]:
 def _structural_cfg(cfg: Any) -> dict[str, Any]:
     if not is_dataclass(cfg):
         return {}
-    return {f.name: getattr(cfg, f.name) for f in fields(cfg) if f.name not in _TRANSIENT_NON_STRUCTURAL_CFG}
+    out = {f.name: getattr(cfg, f.name) for f in fields(cfg) if f.name not in _TRANSIENT_NON_STRUCTURAL_CFG}
+    if out.get("layout") == "AWLL":
+        if hasattr(cfg, "kick_settings"):
+            for name in cfg.kick_settings():
+                out.pop(name, None)
+        if out.get("ens_members") == 1 and "warmup_wm_batches" in out:
+            out["warmup_wm_batches"] = bool(out["warmup_wm_batches"])
+        if hasattr(cfg, "practice_real_at"):
+            out["_has_practice_real"] = bool(cfg.practice_real_at)
+            if cfg.practice_real_at and hasattr(cfg, "practice_real_clips"):
+                out["practice_real_clips"] = cfg.practice_real_clips
+            if getattr(cfg, "practice_real_body", 0) and not getattr(cfg, "practice_real_all", 0):
+                out["practice_real_body"] = True
+                out["_body_after"] = max(int(cfg.practice_real_min_step), 32)
+        if hasattr(cfg, "practice_even"):
+            out["_has_practice_even"] = bool(cfg.practice_even > 0)
+        if hasattr(cfg, "practice_moment_share"):
+            out["_has_practice_moment"] = bool(cfg.practice_moment_share > 0)
+        if hasattr(cfg, "practice_posture_share"):
+            out["_has_practice_posture"] = bool(cfg.practice_posture_share > 0)
+    return out
 
 
 def _normalize_xla_flags(raw: str) -> str:
@@ -225,6 +303,52 @@ def _normalize_xla_flags(raw: str) -> str:
             continue
         kept.append(tok)
     return " ".join(kept)
+
+
+# In paired AWLL, the gradients are computed before either policy optimizer runs.
+# The actor selects the decay trigger, the model has its own schedule, and only
+# apply changes the policy weights. All other fields retain their original scope.
+_POLICY_UPDATE = frozenset({"pi_mom", "pi_wd", "pi_in_polar", "pi_in_blocks", "pi_lr_mult", "pi_lr_end", "lr_decay_len"})
+_MODEL_RATE = frozenset({"wm_lr_mult", "wm_decay_at", "wm_decay_len"})
+_FIXED = frozenset({"init", "warm", "grads1", "grads2", "crit1", "crit2", "test", "screen_book", "awll_messages"})
+# In paired AWLL, model fitting runs only in wm and wm_prefit. The warm
+# actor carries wm_b but no wm weights. Only apply runs the policy optimizer,
+# including its EMA and inverse updates. Keep shapes and branch selectors
+# such as pi_white, pi_white_every, pi_white_parity and wm_ema structural.
+_WM_FIT = frozenset({"wm_step_gamma", "wm_huber", "wm_low_w", "wm_low_z", "wm_low_share", "wm_mom", "wm_lr_end"})
+_PI_FIT = frozenset({"pi_ema", "pi_ema_end", "pi_ema_ramp", "pi_ema_warm", "pi_lr_cos", "pi_beta1", "pi_white_mem"})
+
+
+def _stage_config(config, env, name):
+    """Share paired stage keys. The startup index may omit only rates supplied as data."""
+    if (config.get("layout") != "AWLL" or config.get("learner") != "fast"
+            or config.get("physics") != "nabla" or config.get("ens_members") != 1
+            or env.get("XMIMIC_PAIR") != "1" or env.get("XMIMIC_UNIFY_PAIR_GRADS") != "1"):
+        return config
+
+    sweep = env.get("XMIMIC_PAIR_SWEEP") == "1"
+    model = name == "wm" or (sweep and name == "wm_prefit")
+    if (env.get("XMIMIC_DYNAMIC_DECAY") == "1" and config.get("lr_decay_fix") == 1
+            and (model or name in {"apply", "start"} or re.fullmatch(r"actor[0-9]+", name))):
+        config = {k: v for k, v in config.items() if k not in {"lr_decay_by", "lr_decay_len", "wm_decay_at", "wm_decay_len"}}
+    if name in _FIXED or re.fullmatch(r"(screen_full|screen_short|real_pass)[0-9]+", name):
+        omit = _POLICY_UPDATE | _MODEL_RATE | {"lr_decay_by"}
+    elif re.fullmatch(r"actor[0-9]+", name):
+        omit = _POLICY_UPDATE | _MODEL_RATE
+    elif model:
+        omit = _POLICY_UPDATE | {"lr_decay_by"}
+    elif sweep and name == "apply":
+        omit = _MODEL_RATE | {"lr_decay_by"}
+    elif sweep and name == "symmetry":
+        omit = frozenset()
+    else:
+        return config  # start and unknown programs retain every static fit setting
+    if sweep:
+        if not model:
+            omit |= _WM_FIT
+        if name != "apply":
+            omit |= _PI_FIT
+    return {k: v for k, v in config.items() if k not in omit}
 
 
 def _env_signature() -> dict[str, str]:
@@ -357,7 +481,38 @@ else:
     _DeviceRemapUnpickler = None
 
 
-def _deserialize_record(record: dict[str, Any], target_devices: list[Any]):
+def program_bytes(path: Path) -> bytes:
+    """The program in a stored file, as XLA wrote it."""
+    found = []
+
+    class Unpickler(serialize_executable._JaxPjrtUnpickler):
+        def persistent_load(self, pid):
+            if pid[0] != "exec":
+                return super().persistent_load(pid)
+            found.append(pid[1])
+            return None
+
+    with path.open("rb") as f:
+        record = pickle.load(f)
+    devices = jax.local_devices()  # the program may be one of another card
+    Unpickler(io.BytesIO(record["serialized_executable"]), devices[0].client, devices).load()
+    return found[0]
+
+
+def _load_or_take(record: dict[str, Any], target_devices: list[Any], file: str):
+    """serialize_executable.deserialize_and_load, but a program that is loaded already (ahead.py) is taken from there."""
+
+    class Unpickler(serialize_executable._JaxPjrtUnpickler):
+        def persistent_load(self, pid):
+            if pid[0] != "exec":
+                return super().persistent_load(pid)
+            return ahead.take(file, pid[1])
+
+    program, args_info, no_kwargs = Unpickler(io.BytesIO(record["serialized_executable"]), target_devices[0].client, target_devices).load()
+    return jax.stages.Compiled(program.load(), [], record["input_tree"].unflatten(args_info), record["output_tree"], no_kwargs=no_kwargs)
+
+
+def _deserialize_record(record: dict[str, Any], target_devices: list[Any], file: str = ""):
     serialized = record["serialized_executable"]
     saved_ids = tuple(record.get("execution_device_ids", ()))
     target_ids = tuple(d.id for d in target_devices)
@@ -369,9 +524,30 @@ def _deserialize_record(record: dict[str, Any], target_devices: list[Any]):
         return jax.stages.Compiled(
             unloaded.load(), [], record["input_tree"].unflatten(args_info), record["output_tree"], no_kwargs=no_kwargs
         )
+    if file in ahead.LOADED:
+        return _load_or_take(record, target_devices, file)
     return serialize_executable.deserialize_and_load(
         serialized, record["input_tree"], record["output_tree"], execution_devices=target_devices
     )
+
+
+class _SlimPickler(getattr(serialize_executable, "_JaxPjrtPickler", pickle.Pickler)):
+    def persistent_id(self, obj):
+        found = super().persistent_id(obj)
+        return ("exec", slim(found[1])) if found and found[0] == "exec" else found
+
+
+def _serialize(compiled):
+    """serialize_executable.serialize; on a card without the parts that running a program does not need, so that it loads faster."""
+    serialized, in_tree, out_tree = serialize_executable.serialize(compiled)
+    if jax.default_backend() == "gpu":
+        try:
+            with io.BytesIO() as file:
+                _SlimPickler(file).dump((compiled._executable._unloaded_executable, jax.tree.leaves(compiled.args_info), compiled._no_kwargs))
+                serialized = file.getvalue()
+        except Exception as err:  # noqa: BLE001  (another version of XLA or JAX: the whole program)
+            print(f"[aot_cache] stored in full: {err!r}"[:200], flush=True)
+    return serialized, in_tree, out_tree
 
 
 def _atomic_write_pickle(path: Path, payload: dict[str, Any]) -> None:
@@ -421,7 +597,16 @@ class AOTCache:
         self.source_sha256 = source_sha256 if source_sha256 is not None else _cached_ast_sha256(self.repo_root)
         self.ffi_sha256 = _ffi_lib_sha256(self.repo_root)
         self.sim_id = _sim_identity(xm)
+        self.asset_hashes = _asset_hashes(self.repo_root, cfg)
         self.struct_cfg = _structural_cfg(cfg)
+        motion = getattr(xm, "motion", None)
+        if getattr(motion, "is_compact", False):
+            # CompactMotion metadata includes the store digest and ordered clip names.
+            # Keep it even for the flat actor, whose argument tree omits the metadata.
+            self.sim_id["motion"] = _tree_id_sha256(jax.tree.structure(motion))
+            if motion.library_sha256:
+                self.struct_cfg.pop("bones_store", None)
+                self.struct_cfg.pop("bones_clip_list", None)
         self.env_sig = _env_signature()
         self.pkg_vers = {"jax": jax.__version__, "jaxlib": jaxlib.__version__}
         for pkg in ("numpy", "mujoco"):
@@ -434,7 +619,7 @@ class AOTCache:
             self.directory.mkdir(parents=True, exist_ok=True)
 
     @classmethod
-    def from_env(cls, xm: Any = None, cfg: Any = None) -> AOTCache | None:
+    def from_env(cls, xm: Any = None, cfg: Any = None, source_sha256: str | None = None) -> AOTCache | None:
         mode = _normalize_mode(os.environ.get("XMIMIC_AOT_CACHE", "0"))
         if mode == "off":
             return None
@@ -443,7 +628,7 @@ class AOTCache:
             xdg = os.environ.get("XDG_CACHE_HOME", "")
             base = Path(xdg) / "xmimic" if xdg else Path.home() / ".cache" / "xmimic"
             cache_dir = str(base / "aot_v1")
-        return cls(cache_dir=cache_dir, mode=mode, xm=xm, cfg=cfg)
+        return cls(cache_dir=cache_dir, mode=mode, xm=xm, cfg=cfg, source_sha256=source_sha256)
 
     def _target_devices(self, spec: AOTSpec) -> list[Any]:
         return list(spec.target_devices) if spec.target_devices else [jax.local_devices()[0]]
@@ -457,7 +642,8 @@ class AOTCache:
             "ast_sha256": self.source_sha256,
             "ffi_sha256": self.ffi_sha256,
             "sim_id": self.sim_id,
-            "structural_cfg": self.struct_cfg,
+            "asset_hashes": self.asset_hashes,
+            "structural_cfg": _stage_config(self.struct_cfg, self.env_sig, spec.cache_name or spec.name),
             "arg_abi": _argument_abi(spec.args, spec.static_argnums),
             "compile_kwargs": spec.compile_kwargs or {},
             "device_kind": getattr(dev, "device_kind", str(dev)),
@@ -520,7 +706,7 @@ class AOTCache:
                 raise ValueError("ordered argument ABI mismatch")
             if lowered is not None and _executable_abi(lowered) != abi:
                 raise ValueError("lowered executable ABI mismatch")
-            compiled = _deserialize_record(record, target_devices)
+            compiled = _deserialize_record(record, target_devices, path.name)
             if _executable_abi(compiled) != abi:
                 raise ValueError("restored executable ABI mismatch")
             return compiled, record
@@ -542,12 +728,12 @@ class AOTCache:
         program_path: Path | None = None,
         source_record: dict[str, Any] | None = None,
     ) -> Any:
-        if self.mode not in ("readwrite", "refresh"):
+        if self.mode not in ("readwrite", "refresh") or not ahead.unchanged():
             return compiled
         arg_abi = metadata["arg_abi"]
         if source_record is None:
             try:
-                serialized, in_tree, out_tree = serialize_executable.serialize(compiled)
+                serialized, in_tree, out_tree = _serialize(compiled)
             except Exception as err:
                 print(f"[aot_cache] serialize skipped for {spec.name}: {err!r}", flush=True)
                 return compiled
@@ -588,8 +774,42 @@ class AOTCache:
             print(f"[aot_cache] save skipped for {spec.name}: {err!r}", flush=True)
             return compiled
 
-    def compile_specs(self, specs: list[AOTSpec | Any]) -> list[Any]:
-        """Resolve AOTSpecs via Tier 1 -> Tier 2 (incl. in-batch dedup) -> LPT-first parallel compile."""
+    def message_shapes(self, spec: AOTSpec, trace):
+        """Cache packed-message templates, with the same invalidation as the programs using them."""
+        start = time.perf_counter()
+        metadata = self._metadata(spec, self._target_devices(spec))
+        key = hashlib.sha256(_canonical_json(metadata)).hexdigest()
+        path = self.directory / "shapes" / f"{spec.name}_{key[:24]}.pkl"
+        if self.mode in ("readwrite", "readonly") and path.is_file():
+            try:
+                with path.open("rb") as f:
+                    record = pickle.load(f)
+                if record["digest"] != hashlib.sha256(key.encode() + record["payload"]).digest():
+                    raise ValueError("message shape checksum mismatch")
+                shapes = pickle.loads(record["payload"])
+                print(f"[aot_cache] {spec.name}: hit={time.perf_counter() - start:.3f}s", flush=True)
+                return shapes
+            except Exception as err:
+                print(f"[aot_cache] rejected {path.name}: {err!r}", flush=True)
+
+        shapes = trace()
+        print(f"[aot_cache] {spec.name}: trace={time.perf_counter() - start:.3f}s", flush=True)
+        if self.mode in ("readwrite", "refresh") and ahead.unchanged():
+            try:
+                # A template describes unpacking, never placement. sds binds consumers to the current devices.
+                portable = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, weak_type=x.weak_type), shapes)
+                payload = pickle.dumps(portable, protocol=pickle.HIGHEST_PROTOCOL)
+                _atomic_write_pickle(path, {"digest": hashlib.sha256(key.encode() + payload).digest(), "payload": payload})
+            except Exception as err:
+                print(f"[aot_cache] save skipped for {spec.name}: {err!r}", flush=True)
+        return shapes
+
+    def compile_specs(self, specs: list[AOTSpec | Any], beside: Any = None) -> list[Any]:
+        """Resolve AOTSpecs via Tier 1 -> Tier 2 (incl. in-batch dedup) -> LPT-first parallel compile.
+
+        ``beside()``: work for the calling thread while the compiler runs (all tracing is over by then). ``self.stored[name]``,
+        complete before ``beside`` starts: file, Tier 1 key, argument ABI, card and Tier 2 key ("program") of every spec."""
+        self.stored: dict[str, dict[str, Any]] = {}
         t0 = time.perf_counter()
         results: list[Any] = [None] * len(specs)
         compile_jobs: list[Any] = []
@@ -600,6 +820,37 @@ class AOTCache:
         dup_by_job: dict[int, list[tuple[int, AOTSpec, dict[str, Any], Path, str, list[Any], str, Path, Any]]] = {}
         n_t1 = n_t2 = n_comp = 0
 
+        lookups = {}
+        for idx, item in enumerate(specs):
+            if isinstance(item, AOTSpec):
+                devices = self._target_devices(item)
+                meta = self._metadata(item, devices)
+                lookups[idx] = devices, meta, *self._tier1_path(meta)
+                self.stored[item.name] = {"file": lookups[idx][2].name, "key": lookups[idx][3], "arg_abi": meta["arg_abi"],
+                                          "device": jax.local_devices().index(devices[0])}  # fmt: skip
+
+        def restore(idx):
+            devices, meta, path, key = lookups[idx]
+            start = time.perf_counter()
+            compiled, record = self._load_file(path, devices, meta["arg_abi"], expected_key=key)
+            if compiled is not None:
+                self.stored[specs[idx].name]["program"] = record["program_key"]
+                print(f"[aot_cache] {specs[idx].name}: tier1_hit={time.perf_counter() - start:.2f}s", flush=True)
+            elif self.mode == "readonly":
+                raise FileNotFoundError(f"Required AOT artifact missing for {specs[idx].name}: {path}")
+            return compiled
+
+        workers = min(len(lookups), int(os.environ.get("XMIMIC_AOT_LOAD_WORKERS", "1")))
+        if self.mode != "refresh":
+            if workers > 1:
+                _prepare_runtime_targets()  # register FFI once before concurrent deserialization
+                with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+                    for idx, compiled in zip(lookups, pool.map(restore, lookups)):
+                        results[idx] = compiled
+            else:
+                for idx in lookups:
+                    results[idx] = restore(idx)
+
         for idx, item in enumerate(specs):
             if not isinstance(item, AOTSpec):
                 compile_jobs.append(item)
@@ -607,19 +858,10 @@ class AOTCache:
                 compile_hlo_bytes.append(-1)
                 compile_meta.append((idx, None, None, None, None, None, None, None))
                 continue
-            target_devices = self._target_devices(item)
-            metadata = self._metadata(item, target_devices)
-            t1_path, t1_key = self._tier1_path(metadata)
-            if self.mode != "refresh":
-                th0 = time.perf_counter()
-                compiled, _ = self._load_file(t1_path, target_devices, metadata["arg_abi"], expected_key=t1_key)
-                if compiled is not None:
-                    print(f"[aot_cache] {item.name}: tier1_hit={time.perf_counter() - th0:.2f}s", flush=True)
-                    results[idx] = compiled
-                    n_t1 += 1
-                    continue
-                if self.mode == "readonly":
-                    raise FileNotFoundError(f"Required AOT artifact missing for {item.name}: {t1_path}")
+            if results[idx] is not None:
+                n_t1 += 1
+                continue
+            target_devices, metadata, t1_path, t1_key = lookups[idx]
 
             tl0 = time.perf_counter()
             with self.trace_lock:
@@ -630,6 +872,7 @@ class AOTCache:
             pkey = ppath = None
             if self.program_reuse and self.mode in ("readwrite", "refresh"):
                 pkey, ppath = self._program_key_and_path(metadata, lowered, hlo_text)
+            self.stored[item.name]["program"] = pkey
             if self.mode == "readwrite" and pkey is not None and ppath is not None and ppath.is_file():
                 t2_0 = time.perf_counter()
                 compiled, prec = self._load_file(
@@ -691,6 +934,8 @@ class AOTCache:
             submit_order = sorted(range(len(compile_jobs)), key=lambda j: (-compile_hlo_bytes[j], j)) if lpt else list(range(len(compile_jobs)))
             with concurrent.futures.ThreadPoolExecutor(workers) as pool:
                 futs = [pool.submit(_compile_and_save, j) for j in submit_order]
+                if beside is not None:
+                    beside()
                 for fut in concurrent.futures.as_completed(futs):
                     job_i, idx, comp, is_spec = fut.result()
                     results[idx] = comp
@@ -713,6 +958,9 @@ class AOTCache:
                             results[d_idx] = d_saved
                             n_comp += 1
                             print(f"[aot_cache] {d_spec.name}: in_batch_fallback_compile={time.perf_counter() - tc0:.1f}s", flush=True)
+
+        elif beside is not None:
+            beside()
 
         print(f"[aot_cache] tier1={n_t1} tier2={n_t2} compiled={n_comp} ({time.perf_counter() - t0:.1f}s)", flush=True)
         return results

@@ -13,6 +13,34 @@ import mujoco
 import numpy as np
 
 
+def enable_full_self_collision(mj_model: mujoco.MjModel, meta: dict) -> int:
+    """Enable robot self-collision cleanly and sync MuJoCo's body broadphase masks from child geoms.
+
+    Ground geoms get (contype=1, conaffinity=1); colliding robot geoms get (contype=2, conaffinity=3).
+    Recomputes body_contype and body_conaffinity so broadphase detects robot-robot pairs compiled as disabled.
+    """
+    ground = {int(i) for i in meta["ground_geom_ids"]}
+    robot_g = [int(i) for i in meta["robot_geom_ids"]]
+    n_coll = 0
+    for g in ground:
+        mj_model.geom_contype[g] = 1
+        mj_model.geom_conaffinity[g] = 1
+    for g in robot_g:
+        if mj_model.geom_contype[g] != 0 or mj_model.geom_conaffinity[g] != 0:
+            mj_model.geom_contype[g] = 2
+            mj_model.geom_conaffinity[g] = 3
+            n_coll += 1
+    assert n_coll > 0, "no colliding robot geoms found when enabling full self-collision"
+    mj_model.body_contype[:] = 0
+    mj_model.body_conaffinity[:] = 0
+    for g in range(mj_model.ngeom):
+        bid = int(mj_model.geom_bodyid[g])
+        if bid >= 0:
+            mj_model.body_contype[bid] |= int(mj_model.geom_contype[g])
+            mj_model.body_conaffinity[bid] |= int(mj_model.geom_conaffinity[g])
+    return n_coll
+
+
 class SelfCollision:
     """Non-adjacent body-sphere pairs for differentiable self-collision avoidance and CAD clearance reporting."""
 

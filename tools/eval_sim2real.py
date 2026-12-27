@@ -243,7 +243,7 @@ def main():
     args = ap.parse_args()
     p = Path(args.ckpt)
     if p.is_dir():
-        cands = sorted(p.rglob("*.npz"))
+        cands = sorted(p.rglob("ckpt_*.npz")) or sorted(p.rglob("*.npz"))
         assert cands, f"no .npz checkpoints under {p}"
         p = cands[-1]
     passed, total = eval_ckpt(str(p), args.clip, args.start_s, args.seconds, args.motion_dir, args.speed_limit)
